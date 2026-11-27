@@ -1,0 +1,20 @@
+{
+  "name": "image-occlusion",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "test": "tsx --test tests/*.test.ts"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.25.0",
+    "learnharness-plugin-api": "file:.sdk",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0"
+  }
+}

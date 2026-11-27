@@ -1,0 +1,12 @@
+{
+  "apiVersion": 1,
+  "id": "image-occlusion",
+  "name": "Képkitakarás (Image Occlusion)",
+  "version": "1.0.0",
+  "minAppVersion": "0.7.0",
+  "description": "SVG képkitakarásos tanulókártyák FSRS-6 időközzel (Hide All / Guess One, Hide One / Guess One, téglalap és poligon maszkok, csoportosítás, gyakorló mód).",
+  "author": "LearnHarness Community",
+  "main": "main.js",
+  "backend": "backend.cjs",
+  "styles": "styles.css"
+}

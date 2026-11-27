@@ -1,0 +1,2708 @@
+// src/scheduler.ts
+var W = Object.freeze([
+  0.212,
+  1.2931,
+  2.3065,
+  8.2956,
+  6.4133,
+  0.8334,
+  3.0194,
+  1e-3,
+  1.8722,
+  0.1666,
+  0.796,
+  1.4835,
+  0.0614,
+  0.2629,
+  1.6483,
+  0.6014,
+  1.8729,
+  0.5425,
+  0.0912,
+  0.0658,
+  0.1542
+]);
+var MINUTE = 6e4;
+var DAY = 864e5;
+var round8 = (v) => +v.toFixed(8);
+var DECAY = -W[20];
+var FACTOR = round8(Math.exp(Math.pow(DECAY, -1) * Math.log(0.9)) - 1);
+function formatIntervalHu(ms) {
+  if (!Number.isFinite(ms) || ms < MINUTE) return "< 1 perc";
+  if (ms < 60 * MINUTE) return `${Math.round(ms / MINUTE)} perc`;
+  if (ms < DAY) return `${Math.round(ms / (60 * MINUTE))} \xF3ra`;
+  const days = ms / DAY;
+  if (days < 30) return `${Math.max(1, Math.round(days))} nap`;
+  if (days < 365) {
+    const months = Math.round(days / 30 * 10) / 10;
+    const text2 = Number.isInteger(months) ? String(months) : months.toFixed(1).replace(".", ",");
+    return `${text2} h\xF3nap`;
+  }
+  const years = Math.round(days / 365 * 10) / 10;
+  const text = Number.isInteger(years) ? String(years) : years.toFixed(1).replace(".", ",");
+  return `${text} \xE9v`;
+}
+
+// src/geometry.ts
+var MIN_MASKS = 1;
+var MAX_MASKS = 200;
+var MIN_RECT_DIM = 5e-3;
+var MIN_POLYGON_POINTS = 3;
+var MAX_POLYGON_POINTS = 256;
+var MIN_POLYGON_AREA = 1e-5;
+var MAX_MASK_NOTE_LEN = 2e3;
+var MAX_MASK_LABEL_LEN = 200;
+var MAX_TITLE_LEN = 200;
+var MAX_IMAGE_DIM = 16384;
+var ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+function shoelaceArea(points) {
+  if (points.length < 3) return 0;
+  let sum = 0;
+  for (let i = 0; i < points.length; i++) {
+    const a = points[i];
+    const b = points[(i + 1) % points.length];
+    sum += a.x * b.y - b.x * a.y;
+  }
+  return sum / 2;
+}
+function pointInPolygon(pt, points) {
+  if (points.length < 3) return false;
+  let inside = false;
+  for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+    const pi = points[i];
+    const pj = points[j];
+    const intersects = pi.y > pt.y !== pj.y > pt.y && pt.x < (pj.x - pi.x) * (pt.y - pi.y) / (pj.y - pi.y) + pi.x;
+    if (intersects) inside = !inside;
+  }
+  return inside;
+}
+function pointInMask(pt, mask) {
+  if (mask.kind === "rect") {
+    return pt.x >= mask.x && pt.x <= mask.x + mask.w && pt.y >= mask.y && pt.y <= mask.y + mask.h;
+  }
+  return pointInPolygon(pt, mask.points);
+}
+function getMaskTargetKey(mask) {
+  return mask.groupId ? `group:${mask.groupId}` : `mask:${mask.id}`;
+}
+function normalizeMaskGroups(masks) {
+  const groupCounts = /* @__PURE__ */ new Map();
+  for (const m of masks) {
+    if (m.groupId) {
+      groupCounts.set(m.groupId, (groupCounts.get(m.groupId) ?? 0) + 1);
+    }
+  }
+  return masks.map((m) => {
+    const normalizedGroup = m.groupId && (groupCounts.get(m.groupId) ?? 0) >= 2 ? m.groupId : null;
+    return m.kind === "rect" ? { ...m, groupId: normalizedGroup } : { ...m, groupId: normalizedGroup, points: m.points.map((p) => ({ x: p.x, y: p.y })) };
+  });
+}
+function isUnitFinite(v) {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1;
+}
+function validateNoteMetadata(title, imageWidth, imageHeight) {
+  if (typeof title !== "string") throw new Error("A k\xE1rtya c\xEDme k\xF6telez\u0151.");
+  const trimmed = title.trim();
+  if (trimmed.length < 1 || trimmed.length > MAX_TITLE_LEN) {
+    throw new Error(`A k\xE1rtya c\xEDme 1\u2013${MAX_TITLE_LEN} karakter lehet.`);
+  }
+  if (typeof imageWidth !== "number" || !Number.isInteger(imageWidth) || imageWidth < 1 || imageWidth > MAX_IMAGE_DIM) {
+    throw new Error(`A k\xE9p sz\xE9less\xE9ge 1\u2013${MAX_IMAGE_DIM} eg\xE9sz pixel lehet.`);
+  }
+  if (typeof imageHeight !== "number" || !Number.isInteger(imageHeight) || imageHeight < 1 || imageHeight > MAX_IMAGE_DIM) {
+    throw new Error(`A k\xE9p magass\xE1ga 1\u2013${MAX_IMAGE_DIM} eg\xE9sz pixel lehet.`);
+  }
+  return { title: trimmed, imageWidth, imageHeight };
+}
+function validateMasks(rawMasks) {
+  if (!Array.isArray(rawMasks)) {
+    throw new Error("A maszkok list\xE1ja \xE9rv\xE9nytelen.");
+  }
+  if (rawMasks.length < MIN_MASKS) {
+    throw new Error("Legal\xE1bb 1 maszk sz\xFCks\xE9ges a ment\xE9shez.");
+  }
+  if (rawMasks.length > MAX_MASKS) {
+    throw new Error(`Legfeljebb ${MAX_MASKS} maszk enged\xE9lyezett k\xE1rty\xE1nk\xE9nt.`);
+  }
+  const seenIds = /* @__PURE__ */ new Set();
+  const validated = [];
+  for (let idx = 0; idx < rawMasks.length; idx++) {
+    const item = rawMasks[idx];
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error(`\xC9rv\xE9nytelen maszk objektum (#${idx + 1}).`);
+    }
+    const id = item.id;
+    if (typeof id !== "string" || !ID_RE.test(id)) {
+      throw new Error(`\xC9rv\xE9nytelen maszk azonos\xEDt\xF3 (#${idx + 1}).`);
+    }
+    if (seenIds.has(id)) {
+      throw new Error(`A maszk azonos\xEDt\xF3k nem lehetnek ism\xE9tl\u0151d\u0151ek (egyedi id sz\xFCks\xE9ges): ${id}`);
+    }
+    seenIds.add(id);
+    let groupId = null;
+    if (item.groupId !== null && item.groupId !== void 0) {
+      if (typeof item.groupId !== "string" || !ID_RE.test(item.groupId)) {
+        throw new Error(`\xC9rv\xE9nytelen csoport-azonos\xEDt\xF3: ${id}`);
+      }
+      groupId = item.groupId;
+    }
+    const orderRaw = item.order ?? idx;
+    if (typeof orderRaw !== "number" || !Number.isFinite(orderRaw) || orderRaw < 0) {
+      throw new Error(`\xC9rv\xE9nytelen maszk sorrend: ${id}`);
+    }
+    const order = Math.trunc(orderRaw);
+    let label;
+    if (item.label !== void 0 && item.label !== "") {
+      if (typeof item.label !== "string" || item.label.length > MAX_MASK_LABEL_LEN) {
+        throw new Error(`A maszk c\xEDmk\xE9je legfeljebb ${MAX_MASK_LABEL_LEN} karakter lehet.`);
+      }
+      label = item.label;
+    }
+    let note;
+    if (item.note !== void 0 && item.note !== "") {
+      if (typeof item.note !== "string" || item.note.length > MAX_MASK_NOTE_LEN) {
+        throw new Error(`A maszk megjegyz\xE9se legfeljebb ${MAX_MASK_NOTE_LEN} karakter lehet.`);
+      }
+      note = item.note;
+    }
+    if (item.kind === "rect") {
+      const { x, y, w, h } = item;
+      if (!isUnitFinite(x) || !isUnitFinite(y) || !isUnitFinite(w) || !isUnitFinite(h)) {
+        throw new Error(`A t\xE9glalap koordin\xE1t\xE1i [0, 1] k\xF6z\xF6tti v\xE9ges sz\xE1mok lehetnek (${id}).`);
+      }
+      if (w < MIN_RECT_DIM || h < MIN_RECT_DIM) {
+        throw new Error(`A t\xE9glalap minim\xE1lis m\xE9rete ${MIN_RECT_DIM} (${id}).`);
+      }
+      if (x + w > 1 || y + h > 1) {
+        throw new Error(`A t\xE9glalap nem l\xF3ghat t\xFAl az [0, 1] hat\xE1ron (${id}).`);
+      }
+      const rect = {
+        id,
+        kind: "rect",
+        x,
+        y,
+        w,
+        h,
+        groupId,
+        order,
+        ...label !== void 0 ? { label } : {},
+        ...note !== void 0 ? { note } : {}
+      };
+      validated.push(rect);
+    } else if (item.kind === "polygon") {
+      if (!Array.isArray(item.points)) {
+        throw new Error(`A soksz\xF6g pontjai hi\xE1nyoznak (${id}).`);
+      }
+      if (item.points.length < MIN_POLYGON_POINTS || item.points.length > MAX_POLYGON_POINTS) {
+        throw new Error(`A soksz\xF6g ${MIN_POLYGON_POINTS}\u2013${MAX_POLYGON_POINTS} cs\xFAcsb\xF3l \xE1llhat (${id}).`);
+      }
+      const points = [];
+      for (const rawPt of item.points) {
+        const pt = rawPt;
+        if (!pt || typeof pt !== "object" || !isUnitFinite(pt.x) || !isUnitFinite(pt.y)) {
+          throw new Error(`A soksz\xF6g pontjai [0, 1] k\xF6z\xF6tti v\xE9ges sz\xE1mok lehetnek (${id}).`);
+        }
+        points.push({ x: pt.x, y: pt.y });
+      }
+      if (Math.abs(shoelaceArea(points)) < MIN_POLYGON_AREA) {
+        throw new Error(`A soksz\xF6g ter\xFClete t\xFAl kicsi (min. ${MIN_POLYGON_AREA}) (${id}).`);
+      }
+      const poly = {
+        id,
+        kind: "polygon",
+        points,
+        groupId,
+        order,
+        ...label !== void 0 ? { label } : {},
+        ...note !== void 0 ? { note } : {}
+      };
+      validated.push(poly);
+    } else {
+      throw new Error(`Ismeretlen maszk t\xEDpus (${id}).`);
+    }
+  }
+  return normalizeMaskGroups(validated);
+}
+function getMaskVisibility(mask, activeTargetKey, mode, revealed, toggleAllHidden) {
+  const isTarget = getMaskTargetKey(mask) === activeTargetKey;
+  if (!revealed) {
+    if (toggleAllHidden) return "revealed-outline";
+    if (isTarget) return "target";
+    return mode === "hide-all-guess-one" ? "occluded" : "hidden";
+  }
+  if (toggleAllHidden) {
+    return isTarget ? "revealed-target" : "revealed-outline";
+  }
+  if (isTarget) return "revealed-target";
+  return mode === "hide-all-guess-one" ? "occluded" : "hidden";
+}
+
+// src/image-client.ts
+var MAX_CLIENT_DIMENSION = 2400;
+var MAX_RAW_GIF_BYTES = 4 * 1024 * 1024;
+var MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+var MAX_UPLOAD_BASE64 = 14e6;
+var DEFAULT_CACHE_MAX_ENTRIES = 60;
+var ALLOWED_INPUT_MIMES = /* @__PURE__ */ new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+function bytesToBase64(bytes) {
+  const chunkSize = 32768;
+  const parts = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    parts.push(String.fromCharCode(...slice));
+  }
+  return btoa(parts.join(""));
+}
+function base64ToBytes(base64) {
+  const binary = atob(base64);
+  const buffer = new ArrayBuffer(binary.length);
+  const bytes = new Uint8Array(buffer);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+function loadImageElement(blob) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => resolve({ img, url });
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("A k\xE9pf\xE1jl nem dek\xF3dolhat\xF3."));
+    };
+    img.src = url;
+  });
+}
+function canvasToBlob(canvas, mime, quality) {
+  return new Promise((resolve) => {
+    canvas.toBlob((blob) => resolve(blob), mime, quality);
+  });
+}
+function extractImageFileFromClipboard(event) {
+  const items = event.clipboardData?.items;
+  if (!items) return null;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item && item.kind === "file" && item.type.startsWith("image/")) {
+      const file = item.getAsFile();
+      if (file) return file;
+    }
+  }
+  return null;
+}
+function extractImageFileFromDrop(event) {
+  const files = event.dataTransfer?.files;
+  if (!files || files.length === 0) return null;
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    if (file && file.type.startsWith("image/")) return file;
+  }
+  return files[0] ?? null;
+}
+async function prepareImageForUpload(file) {
+  if (file.type && !ALLOWED_INPUT_MIMES.has(file.type)) {
+    throw new Error("Csak PNG, JPEG, WebP \xE9s GIF k\xE9pek t\xE1mogatottak (SVG nem enged\xE9lyezett).");
+  }
+  const { img, url } = await loadImageElement(file);
+  try {
+    const natW = img.naturalWidth;
+    const natH = img.naturalHeight;
+    if (!natW || !natH) {
+      throw new Error("\xC9rv\xE9nytelen k\xE9pm\xE9ret.");
+    }
+    if (file.type === "image/gif" && file.size <= MAX_RAW_GIF_BYTES && natW <= MAX_CLIENT_DIMENSION && natH <= MAX_CLIENT_DIMENSION) {
+      const arr2 = new Uint8Array(await file.arrayBuffer());
+      const base642 = bytesToBase64(arr2);
+      if (base642.length > MAX_UPLOAD_BASE64 || arr2.byteLength > MAX_UPLOAD_BYTES) {
+        throw new Error("A GIF f\xE1jl m\xE9rete meghaladja a megengedett korl\xE1tot.");
+      }
+      const previewUrl2 = URL.createObjectURL(file);
+      return { base64: base642, width: natW, height: natH, mime: "image/gif", previewUrl: previewUrl2 };
+    }
+    const scale = Math.min(1, MAX_CLIENT_DIMENSION / Math.max(natW, natH));
+    const targetW = Math.max(1, Math.round(natW * scale));
+    const targetH = Math.max(1, Math.round(natH * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx2d = canvas.getContext("2d");
+    if (!ctx2d) throw new Error("A b\xF6ng\xE9sz\u0151 nem t\xE1mogatja a 2D canvas rajzol\xE1st.");
+    ctx2d.imageSmoothingEnabled = true;
+    ctx2d.imageSmoothingQuality = "high";
+    ctx2d.drawImage(img, 0, 0, targetW, targetH);
+    let outBlob = await canvasToBlob(canvas, "image/webp", 0.88);
+    let outMime = "image/webp";
+    if (!outBlob || outBlob.type !== "image/webp") {
+      outBlob = await canvasToBlob(canvas, "image/jpeg", 0.88);
+      outMime = "image/jpeg";
+    }
+    if (!outBlob) {
+      throw new Error("A k\xE9p t\xF6m\xF6r\xEDt\xE9se sikertelen.");
+    }
+    const arr = new Uint8Array(await outBlob.arrayBuffer());
+    if (arr.byteLength > MAX_UPLOAD_BYTES) {
+      throw new Error("A feldolgozott k\xE9p m\xE9rete meghaladja a 10 MiB korl\xE1tot.");
+    }
+    const base64 = bytesToBase64(arr);
+    if (base64.length > MAX_UPLOAD_BASE64) {
+      throw new Error("A k\xE9p m\xE9rete meghaladja a felt\xF6lt\xE9si korl\xE1tot.");
+    }
+    const previewUrl = URL.createObjectURL(outBlob);
+    return { base64, width: targetW, height: targetH, mime: outMime, previewUrl };
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+var ImageUrlCache = class {
+  ctx;
+  maxEntries;
+  entries = /* @__PURE__ */ new Map();
+  inflight = /* @__PURE__ */ new Map();
+  disposed = false;
+  constructor(ctx, maxEntries = DEFAULT_CACHE_MAX_ENTRIES) {
+    this.ctx = ctx;
+    this.maxEntries = maxEntries;
+  }
+  touch(imageId, entry) {
+    this.entries.delete(imageId);
+    this.entries.set(imageId, entry);
+  }
+  evictUnpinned() {
+    if (this.entries.size <= this.maxEntries) return;
+    for (const [id, entry] of this.entries) {
+      if (this.entries.size <= this.maxEntries) break;
+      if (entry.refCount <= 0) {
+        this.entries.delete(id);
+        URL.revokeObjectURL(entry.url);
+      }
+    }
+  }
+  async acquireImageUrl(imageId) {
+    if (this.disposed) {
+      throw new Error("ImageUrlCache has been disposed");
+    }
+    const existing = this.entries.get(imageId);
+    if (existing) {
+      existing.refCount += 1;
+      this.touch(imageId, existing);
+      let released2 = false;
+      return {
+        url: existing.url,
+        release: () => {
+          if (released2) return;
+          released2 = true;
+          existing.refCount = Math.max(0, existing.refCount - 1);
+          this.evictUnpinned();
+        }
+      };
+    }
+    let pending = this.inflight.get(imageId);
+    if (!pending) {
+      pending = (async () => {
+        const payload = await this.ctx.call("get-image", { imageId });
+        const bytes = base64ToBytes(payload.base64);
+        const blob = new Blob([bytes], { type: payload.mime });
+        const objectUrl = URL.createObjectURL(blob);
+        if (this.disposed) {
+          URL.revokeObjectURL(objectUrl);
+          throw new Error("ImageUrlCache disposed during fetch");
+        }
+        return objectUrl;
+      })();
+      this.inflight.set(imageId, pending);
+    }
+    let url;
+    try {
+      url = await pending;
+    } finally {
+      if (this.inflight.get(imageId) === pending) {
+        this.inflight.delete(imageId);
+      }
+    }
+    if (this.disposed) {
+      URL.revokeObjectURL(url);
+      throw new Error("ImageUrlCache disposed");
+    }
+    let entry = this.entries.get(imageId);
+    if (!entry) {
+      entry = { url, refCount: 0 };
+      this.entries.set(imageId, entry);
+    } else if (entry.url !== url) {
+      URL.revokeObjectURL(url);
+    }
+    entry.refCount += 1;
+    this.touch(imageId, entry);
+    this.evictUnpinned();
+    let released = false;
+    return {
+      url: entry.url,
+      release: () => {
+        if (released) return;
+        released = true;
+        entry.refCount = Math.max(0, entry.refCount - 1);
+        this.evictUnpinned();
+      }
+    };
+  }
+  invalidate(imageId) {
+    const entry = this.entries.get(imageId);
+    if (entry && entry.refCount <= 0) {
+      this.entries.delete(imageId);
+      URL.revokeObjectURL(entry.url);
+    }
+  }
+  disposeAll() {
+    this.disposed = true;
+    for (const entry of this.entries.values()) {
+      URL.revokeObjectURL(entry.url);
+    }
+    this.entries.clear();
+    this.inflight.clear();
+  }
+};
+
+// src/svg-stage.ts
+var SVG_NS = "http://www.w3.org/2000/svg";
+function svgEl(tag, attrs = {}) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    node.setAttribute(k, String(v));
+  }
+  return node;
+}
+var SvgStage = class {
+  viewport;
+  canvasWrap;
+  imgEl;
+  svg;
+  maskLayer;
+  overlayLayer;
+  imageWidth = 1e3;
+  imageHeight = 750;
+  zoom = 1;
+  panX = 0;
+  panY = 0;
+  panToolActive = false;
+  panning = false;
+  panStartClientX = 0;
+  panStartClientY = 0;
+  panOriginX = 0;
+  panOriginY = 0;
+  onTransformChange;
+  constructor(options) {
+    this.onTransformChange = options.onTransformChange;
+    this.viewport = document.createElement("div");
+    this.viewport.className = "io-stage-viewport";
+    this.canvasWrap = document.createElement("div");
+    this.canvasWrap.className = "io-stage-canvas";
+    this.imgEl = document.createElement("img");
+    this.imgEl.className = "io-stage-image";
+    this.imgEl.draggable = false;
+    this.imgEl.alt = "K\xE9pkitakar\xE1s k\xE9p";
+    this.svg = svgEl("svg", {
+      class: "io-stage-svg",
+      viewBox: `0 0 ${this.imageWidth} ${this.imageHeight}`,
+      preserveAspectRatio: "none"
+    });
+    this.maskLayer = svgEl("g", { class: "io-mask-layer" });
+    this.overlayLayer = svgEl("g", { class: "io-overlay-layer" });
+    this.svg.append(this.maskLayer, this.overlayLayer);
+    this.canvasWrap.append(this.imgEl, this.svg);
+    this.viewport.append(this.canvasWrap);
+    options.container.append(this.viewport);
+    this.bindViewportEvents(options.signal, options.interactivePan ?? true);
+  }
+  bindViewportEvents(signal, allowPan) {
+    this.viewport.addEventListener(
+      "wheel",
+      (event) => {
+        event.preventDefault();
+        const factor = event.deltaY < 0 ? 1.15 : 1 / 1.15;
+        const rect = this.viewport.getBoundingClientRect();
+        const cx = event.clientX - rect.left - rect.width / 2;
+        const cy = event.clientY - rect.top - rect.height / 2;
+        this.zoomAround(this.zoom * factor, cx, cy);
+      },
+      { passive: false, signal }
+    );
+    if (!allowPan) return;
+    this.viewport.addEventListener(
+      "pointerdown",
+      (event) => {
+        const isMiddle = event.button === 1;
+        const isLeftPan = event.button === 0 && this.panToolActive;
+        if (!isMiddle && !isLeftPan) return;
+        event.preventDefault();
+        this.panning = true;
+        this.panStartClientX = event.clientX;
+        this.panStartClientY = event.clientY;
+        this.panOriginX = this.panX;
+        this.panOriginY = this.panY;
+        this.viewport.setPointerCapture(event.pointerId);
+        this.viewport.classList.add("is-panning");
+      },
+      { signal }
+    );
+    this.viewport.addEventListener(
+      "pointermove",
+      (event) => {
+        if (!this.panning) return;
+        this.panX = this.panOriginX + (event.clientX - this.panStartClientX);
+        this.panY = this.panOriginY + (event.clientY - this.panStartClientY);
+        this.applyTransform();
+      },
+      { signal }
+    );
+    const stopPan = (event) => {
+      if (!this.panning) return;
+      this.panning = false;
+      this.viewport.classList.remove("is-panning");
+      if (this.viewport.hasPointerCapture(event.pointerId)) {
+        this.viewport.releasePointerCapture(event.pointerId);
+      }
+    };
+    this.viewport.addEventListener("pointerup", stopPan, { signal });
+    this.viewport.addEventListener("pointercancel", stopPan, { signal });
+  }
+  setPanToolActive(active) {
+    this.panToolActive = active;
+    this.viewport.classList.toggle("io-pan-cursor", active);
+  }
+  setImage(url, width, height) {
+    this.imageWidth = Math.max(1, width);
+    this.imageHeight = Math.max(1, height);
+    this.imgEl.src = url;
+    this.svg.setAttribute("viewBox", `0 0 ${this.imageWidth} ${this.imageHeight}`);
+    this.canvasWrap.style.aspectRatio = `${this.imageWidth} / ${this.imageHeight}`;
+    this.fitToView();
+  }
+  clearImage() {
+    this.imgEl.removeAttribute("src");
+    this.maskLayer.replaceChildren();
+    this.overlayLayer.replaceChildren();
+  }
+  getDimensions() {
+    return { width: this.imageWidth, height: this.imageHeight };
+  }
+  getTransform() {
+    return { zoom: this.zoom, panX: this.panX, panY: this.panY };
+  }
+  zoomAround(nextZoom, pivotX = 0, pivotY = 0) {
+    const clamped = Math.min(6, Math.max(0.5, nextZoom));
+    const ratio = clamped / this.zoom;
+    this.panX = pivotX - (pivotX - this.panX) * ratio;
+    this.panY = pivotY - (pivotY - this.panY) * ratio;
+    this.zoom = clamped;
+    this.applyTransform();
+  }
+  zoomBy(factor) {
+    this.zoomAround(this.zoom * factor, 0, 0);
+  }
+  fitToView() {
+    this.zoom = 1;
+    this.panX = 0;
+    this.panY = 0;
+    this.applyTransform();
+  }
+  applyTransform() {
+    this.canvasWrap.style.transform = `translate(${this.panX}px, ${this.panY}px) scale(${this.zoom})`;
+    this.onTransformChange?.(this.getTransform());
+  }
+  clientToNormalized(clientX, clientY, clamp = true) {
+    const rect = this.svg.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 };
+    let x = (clientX - rect.left) / rect.width;
+    let y = (clientY - rect.top) / rect.height;
+    if (clamp) {
+      x = Math.min(1, Math.max(0, x));
+      y = Math.min(1, Math.max(0, y));
+    }
+    return { x, y };
+  }
+  renderMasks(masks, getStyle) {
+    this.maskLayer.replaceChildren();
+    const w = this.imageWidth;
+    const h = this.imageHeight;
+    for (const mask of masks) {
+      const style = getStyle(mask);
+      if (style.visualState === "hidden") continue;
+      const g = svgEl("g", {
+        class: [
+          "io-mask-group",
+          style.visualState ? `io-mask-${style.visualState}` : "io-mask-editor",
+          style.selected ? "is-selected" : ""
+        ].filter(Boolean).join(" "),
+        "data-mask-id": mask.id
+      });
+      let labelX = 0;
+      let labelY = 0;
+      if (mask.kind === "rect") {
+        const rx = mask.x * w;
+        const ry = mask.y * h;
+        const rw = mask.w * w;
+        const rh = mask.h * h;
+        const rect = svgEl("rect", {
+          x: rx,
+          y: ry,
+          width: rw,
+          height: rh,
+          rx: Math.min(4, Math.min(rw, rh) * 0.12),
+          class: "io-mask-shape"
+        });
+        g.append(rect);
+        labelX = rx + rw / 2;
+        labelY = ry + rh / 2;
+      } else {
+        const ptsAttr = mask.points.map((p) => `${(p.x * w).toFixed(2)},${(p.y * h).toFixed(2)}`).join(" ");
+        const poly = svgEl("polygon", {
+          points: ptsAttr,
+          class: "io-mask-shape"
+        });
+        g.append(poly);
+        let sx = 0;
+        let sy = 0;
+        for (const p of mask.points) {
+          sx += p.x * w;
+          sy += p.y * h;
+        }
+        labelX = sx / Math.max(1, mask.points.length);
+        labelY = sy / Math.max(1, mask.points.length);
+      }
+      if (style.groupBadge) {
+        const fontSize = Math.max(12, Math.min(w, h) * 0.024);
+        const text = svgEl("text", {
+          x: labelX,
+          y: labelY,
+          class: "io-mask-badge-text",
+          "font-size": fontSize,
+          "text-anchor": "middle",
+          "dominant-baseline": "central"
+        });
+        text.textContent = style.groupBadge;
+        g.append(text);
+      }
+      this.maskLayer.append(g);
+    }
+  }
+};
+
+// src/editor.ts
+var MAX_HISTORY = 100;
+function lifetime(...parents) {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  const valid = parents.filter((p) => Boolean(p));
+  for (const parent of valid) {
+    if (parent.aborted) abort();
+    else parent.addEventListener("abort", abort, { once: true });
+  }
+  controller.signal.addEventListener(
+    "abort",
+    () => {
+      for (const parent of valid) parent.removeEventListener("abort", abort);
+    },
+    { once: true }
+  );
+  if (controller.signal.aborted) {
+    for (const parent of valid) parent.removeEventListener("abort", abort);
+  }
+  return controller;
+}
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== void 0) node.textContent = text;
+  return node;
+}
+function cloneMasks(masks) {
+  return masks.map(
+    (m) => m.kind === "rect" ? { ...m } : { ...m, points: m.points.map((p) => ({ x: p.x, y: p.y })) }
+  );
+}
+function clamp01(v) {
+  return Math.min(1, Math.max(0, v));
+}
+function isEditableTarget(target) {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+function groupBadgeMap(masks) {
+  const map = /* @__PURE__ */ new Map();
+  let idx = 1;
+  for (const m of masks) {
+    if (m.groupId && !map.has(m.groupId)) {
+      map.set(m.groupId, `C${idx++}`);
+    }
+  }
+  return map;
+}
+function openEditorSurface(options) {
+  const { ctx, parentSignal, imageCache, decks, defaultDeckId, existingNote, onSaved } = options;
+  let handle = null;
+  handle = ctx.ui.openSurface(
+    {
+      title: existingNote ? `Szerkeszt\xE9s: ${existingNote.title}` : "\xDAj k\xE9pkitakar\xE1s k\xE1rtya",
+      background: "opaque",
+      content: (container, hostSignal) => {
+        const scope = lifetime(parentSignal, hostSignal, ctx.signal);
+        const signal = scope.signal;
+        const root = el("div", "io-root io-surface io-editor-surface");
+        root.tabIndex = -1;
+        root.setAttribute("data-plugin-initial-focus", "");
+        let tool = existingNote ? "select" : "rect";
+        let masks = existingNote ? cloneMasks(existingNote.masks) : [];
+        let selectedIds = /* @__PURE__ */ new Set();
+        let draftPolygon = [];
+        let draftRect = null;
+        let pointerHover = null;
+        let undoStack = [];
+        let redoStack = [];
+        let uploadedImage = null;
+        let acquiredExisting = null;
+        let imageWidth = existingNote?.imageWidth ?? 0;
+        let imageHeight = existingNote?.imageHeight ?? 0;
+        let hasImage = Boolean(existingNote);
+        let saving = false;
+        let dragOp = null;
+        const header = el("header", "io-surface-header");
+        const headerTitle = el(
+          "h2",
+          "io-surface-title",
+          existingNote ? "K\xE1rtya szerkeszt\xE9se" : "\xDAj k\xE9pkitakar\xE1s k\xE1rtya"
+        );
+        const toolGroup = el("div", "io-toolbar-group");
+        const zoomGroup = el("div", "io-toolbar-group");
+        const headerRight = el("div", "io-toolbar-group io-header-actions");
+        header.append(headerTitle, toolGroup, zoomGroup, headerRight);
+        const toolButtons = /* @__PURE__ */ new Map();
+        const toolDefs = [
+          ["select", "Kijel\xF6l\xE9s (V)", "Kijel\xF6l\xE9s, mozgat\xE1s, \xE1tm\xE9retez\xE9s (V)"],
+          ["rect", "T\xE9glalap (R)", "T\xE9glalap maszk rajzol\xE1sa (R)"],
+          ["polygon", "Soksz\xF6g (P)", "Soksz\xF6g maszk rajzol\xE1sa (P) \u2014 duplakattint\xE1s vagy Enter lez\xE1rja"],
+          ["pan", "P\xE1szt\xE1z\xE1s (H)", "K\xE9p mozgat\xE1sa / p\xE1szt\xE1z\xE1sa (H)"]
+        ];
+        for (const [id, label, tip] of toolDefs) {
+          const btn = el("button", "io-btn io-btn-sm", label);
+          btn.type = "button";
+          btn.title = tip;
+          btn.addEventListener("click", () => setTool(id), { signal });
+          toolButtons.set(id, btn);
+          toolGroup.append(btn);
+        }
+        const btnGroup = el("button", "io-btn io-btn-sm", "Csoport (G)");
+        btnGroup.type = "button";
+        btnGroup.title = "Kijel\xF6lt maszkok csoportos\xEDt\xE1sa (G)";
+        btnGroup.addEventListener("click", () => groupSelected(), { signal });
+        const btnUngroup = el("button", "io-btn io-btn-sm", "Sz\xE9tbont (U)");
+        btnUngroup.type = "button";
+        btnUngroup.title = "Csoport felbont\xE1sa (U)";
+        btnUngroup.addEventListener("click", () => ungroupSelected(), { signal });
+        const btnUndo = el("button", "io-btn io-btn-sm", "Vissza");
+        btnUndo.type = "button";
+        btnUndo.title = "Visszavon\xE1s (Ctrl+Z)";
+        btnUndo.addEventListener("click", () => undo(), { signal });
+        const btnRedo = el("button", "io-btn io-btn-sm", "\xDAjra");
+        btnRedo.type = "button";
+        btnRedo.title = "\xDAjra (Ctrl+Y)";
+        btnRedo.addEventListener("click", () => redo(), { signal });
+        const btnDelete = el("button", "io-btn io-btn-sm io-btn-danger", "T\xF6rl\xE9s");
+        btnDelete.type = "button";
+        btnDelete.title = "Kijel\xF6lt maszk t\xF6rl\xE9se (Del)";
+        btnDelete.addEventListener("click", () => deleteSelected(), { signal });
+        toolGroup.append(btnGroup, btnUngroup, btnUndo, btnRedo, btnDelete);
+        const btnZoomOut = el("button", "io-btn io-btn-sm", "\u2212");
+        btnZoomOut.type = "button";
+        btnZoomOut.title = "Kicsiny\xEDt\xE9s";
+        const zoomLabel = el("span", "io-zoom-label", "100%");
+        const btnZoomIn = el("button", "io-btn io-btn-sm", "+");
+        btnZoomIn.type = "button";
+        btnZoomIn.title = "Nagy\xEDt\xE1s";
+        const btnFit = el("button", "io-btn io-btn-sm", "Igaz\xEDt\xE1s");
+        btnFit.type = "button";
+        zoomGroup.append(btnZoomOut, zoomLabel, btnZoomIn, btnFit);
+        const btnSave = el("button", "io-btn io-btn-primary", "Ment\xE9s");
+        btnSave.type = "button";
+        headerRight.append(btnSave);
+        const body = el("div", "io-editor-body");
+        const stageCol = el("div", "io-editor-stage-col");
+        const dropHint = el("div", "io-drop-zone");
+        const dropTitle = el("p", "io-drop-title", "Illessz be k\xE9pet (Ctrl+V), h\xFAzd ide, vagy v\xE1lassz f\xE1jlt");
+        const dropSub = el("p", "io-muted", "PNG, JPEG, WebP, GIF \u2022 max. 10 MiB \u2022 automatikus \u2264 2400 px optimaliz\xE1l\xE1s");
+        const fileInput = el("input");
+        fileInput.type = "file";
+        fileInput.accept = "image/png,image/jpeg,image/webp,image/gif";
+        fileInput.hidden = true;
+        const btnChooseImg = el("button", "io-btn io-btn-primary", "K\xE9p kiv\xE1laszt\xE1sa\u2026");
+        btnChooseImg.type = "button";
+        btnChooseImg.addEventListener("click", () => fileInput.click(), { signal });
+        dropHint.append(dropTitle, dropSub, btnChooseImg);
+        const stageHost = el("div", "io-editor-stage-host");
+        stageHost.hidden = !hasImage;
+        dropHint.hidden = hasImage;
+        stageCol.append(fileInput, dropHint, stageHost);
+        const stage = new SvgStage({
+          container: stageHost,
+          signal,
+          onTransformChange: (t) => {
+            zoomLabel.textContent = `${Math.round(t.zoom * 100)}%`;
+          }
+        });
+        btnZoomOut.addEventListener("click", () => stage.zoomBy(1 / 1.25), { signal });
+        btnZoomIn.addEventListener("click", () => stage.zoomBy(1.25), { signal });
+        btnFit.addEventListener("click", () => stage.fitToView(), { signal });
+        const sidebar = el("aside", "io-editor-sidebar");
+        const titleField = el("label", "io-field");
+        const titleInput = el("input", "io-input");
+        titleInput.type = "text";
+        titleInput.maxLength = 200;
+        titleInput.placeholder = "Pl. Naprendszer bolyg\xF3i";
+        titleInput.value = existingNote?.title ?? "";
+        titleField.append(el("span", "io-label", "K\xE1rtya c\xEDme"), titleInput);
+        const deckField = el("label", "io-field");
+        const deckSelect = el("select", "io-input");
+        for (const d of decks) {
+          const opt = el("option", void 0, d.name);
+          opt.value = d.id;
+          deckSelect.append(opt);
+        }
+        deckSelect.value = existingNote?.deckId ?? defaultDeckId ?? decks[0]?.id ?? "";
+        deckField.append(el("span", "io-label", "Pakli"), deckSelect);
+        const modeField = el("label", "io-field");
+        const modeSelect = el("select", "io-input");
+        const optAll = el("option", void 0, "Mindet takar, egyet k\xE9rdez");
+        optAll.value = "hide-all-guess-one";
+        const optOne = el("option", void 0, "Egyet takar, egyet k\xE9rdez");
+        optOne.value = "hide-one-guess-one";
+        modeSelect.append(optAll, optOne);
+        modeSelect.value = existingNote?.mode ?? "hide-all-guess-one";
+        modeField.append(el("span", "io-label", "Kitakar\xE1si m\xF3d"), modeSelect);
+        const replaceRow = el("div", "io-field");
+        const btnReplaceImg = el("button", "io-btn io-btn-sm", hasImage ? "K\xE9p cser\xE9je\u2026" : "K\xE9p bet\xF6lt\xE9se\u2026");
+        btnReplaceImg.type = "button";
+        btnReplaceImg.addEventListener("click", () => fileInput.click(), { signal });
+        const imgInfo = el(
+          "span",
+          "io-muted io-img-dims",
+          hasImage ? `${imageWidth} \xD7 ${imageHeight} px` : "Nincs k\xE9p bet\xF6ltve"
+        );
+        replaceRow.append(btnReplaceImg, imgInfo);
+        const maskBox = el("section", "io-inspector-card");
+        const maskHeading = el("h3", "io-inspector-heading", "Kijel\xF6lt maszk");
+        const maskEmpty = el("p", "io-muted", "Jel\xF6lj ki egy maszkot a r\xE9szletek szerkeszt\xE9s\xE9hez.");
+        const maskFields = el("div", "io-mask-fields");
+        maskFields.hidden = true;
+        const maskLabelField = el("label", "io-field");
+        const maskLabelInput = el("input", "io-input");
+        maskLabelInput.type = "text";
+        maskLabelInput.maxLength = 200;
+        maskLabelInput.placeholder = "Opcion\xE1lis c\xEDmke (pl. 1. elem)";
+        maskLabelField.append(el("span", "io-label", "Maszk c\xEDmk\xE9je"), maskLabelInput);
+        const maskNoteField = el("label", "io-field");
+        const maskNoteInput = el("textarea", "io-input io-textarea");
+        maskNoteInput.maxLength = MAX_MASK_NOTE_LEN;
+        maskNoteInput.rows = 4;
+        maskNoteInput.placeholder = "Extra magyar\xE1zat / megjegyz\xE9s (v\xE1lasz felfed\xE9sekor jelenik meg)";
+        const maskNoteCounter = el("span", "io-muted io-char-count", `0 / ${MAX_MASK_NOTE_LEN}`);
+        maskNoteField.append(el("span", "io-label", "Megjegyz\xE9s"), maskNoteInput, maskNoteCounter);
+        const maskGroupInfo = el("p", "io-muted");
+        maskFields.append(maskLabelField, maskNoteField, maskGroupInfo);
+        maskBox.append(maskHeading, maskEmpty, maskFields);
+        const statusBar = el("div", "io-editor-status");
+        const maskSummary = el("p", "io-muted");
+        const errorBox = el("p", "io-error");
+        errorBox.setAttribute("role", "alert");
+        statusBar.append(maskSummary, errorBox);
+        sidebar.append(titleField, deckField, modeField, replaceRow, maskBox, statusBar);
+        body.append(stageCol, sidebar);
+        root.append(header, body);
+        container.append(root);
+        function showError(msg) {
+          if (!signal.aborted) errorBox.textContent = msg;
+        }
+        function pushHistory() {
+          undoStack.push(cloneMasks(masks));
+          if (undoStack.length > MAX_HISTORY) undoStack.shift();
+          redoStack = [];
+          updateControls();
+        }
+        function undo() {
+          const prev = undoStack.pop();
+          if (!prev) return;
+          redoStack.push(cloneMasks(masks));
+          masks = prev;
+          selectedIds = new Set([...selectedIds].filter((id) => masks.some((m) => m.id === id)));
+          draftPolygon = [];
+          renderAll();
+        }
+        function redo() {
+          const next = redoStack.pop();
+          if (!next) return;
+          undoStack.push(cloneMasks(masks));
+          masks = next;
+          selectedIds = new Set([...selectedIds].filter((id) => masks.some((m) => m.id === id)));
+          draftPolygon = [];
+          renderAll();
+        }
+        function setTool(nextTool) {
+          tool = nextTool;
+          if (tool !== "polygon") {
+            draftPolygon = [];
+          }
+          stage.setPanToolActive(tool === "pan");
+          renderAll();
+        }
+        function nextOrder() {
+          return masks.reduce((max, m) => Math.max(max, m.order + 1), 0);
+        }
+        function groupSelected() {
+          if (selectedIds.size < 2) {
+            showError("Csoportos\xEDt\xE1shoz jel\xF6lj ki legal\xE1bb 2 maszkot (Shift+kattint\xE1s).");
+            return;
+          }
+          pushHistory();
+          const gid = `g-${crypto.randomUUID().slice(0, 8)}`;
+          masks = normalizeMaskGroups(
+            masks.map((m) => selectedIds.has(m.id) ? { ...m, groupId: gid } : m)
+          );
+          showError("");
+          renderAll();
+        }
+        function ungroupSelected() {
+          const hasGrouped = masks.some((m) => selectedIds.has(m.id) && m.groupId !== null);
+          if (!hasGrouped) return;
+          pushHistory();
+          masks = normalizeMaskGroups(
+            masks.map((m) => selectedIds.has(m.id) ? { ...m, groupId: null } : m)
+          );
+          showError("");
+          renderAll();
+        }
+        function deleteSelected() {
+          if (selectedIds.size === 0) return;
+          pushHistory();
+          masks = normalizeMaskGroups(masks.filter((m) => !selectedIds.has(m.id)));
+          selectedIds.clear();
+          showError("");
+          renderAll();
+        }
+        function commitPolygon() {
+          if (draftPolygon.length < 3) {
+            showError("A soksz\xF6g lez\xE1r\xE1s\xE1hoz legal\xE1bb 3 cs\xFAcs sz\xFCks\xE9ges.");
+            return;
+          }
+          if (Math.abs(shoelaceArea(draftPolygon)) < MIN_POLYGON_AREA) {
+            showError("A soksz\xF6g ter\xFClete t\xFAl kicsi (nem lehet egy vonalban).");
+            return;
+          }
+          pushHistory();
+          const id = `m-${crypto.randomUUID().slice(0, 8)}`;
+          const newPoly = {
+            id,
+            kind: "polygon",
+            points: draftPolygon.map((p) => ({ x: clamp01(p.x), y: clamp01(p.y) })),
+            groupId: null,
+            order: nextOrder()
+          };
+          masks = [...masks, newPoly];
+          selectedIds = /* @__PURE__ */ new Set([id]);
+          draftPolygon = [];
+          showError("");
+          renderAll();
+        }
+        function updateInspector() {
+          const singleId = selectedIds.size === 1 ? [...selectedIds][0] : void 0;
+          const selected = singleId ? masks.find((m) => m.id === singleId) : void 0;
+          if (!selected) {
+            maskEmpty.hidden = false;
+            maskEmpty.textContent = selectedIds.size > 1 ? `${selectedIds.size} maszk kijel\xF6lve \u2014 haszn\xE1ld a Csoport (G) vagy T\xF6rl\xE9s gombot.` : "Jel\xF6lj ki egy maszkot a r\xE9szletek szerkeszt\xE9s\xE9hez.";
+            maskFields.hidden = true;
+            return;
+          }
+          maskEmpty.hidden = true;
+          maskFields.hidden = false;
+          if (document.activeElement !== maskLabelInput) {
+            maskLabelInput.value = selected.label ?? "";
+          }
+          if (document.activeElement !== maskNoteInput) {
+            maskNoteInput.value = selected.note ?? "";
+          }
+          maskNoteCounter.textContent = `${(selected.note ?? "").length} / ${MAX_MASK_NOTE_LEN}`;
+          const badges = groupBadgeMap(masks);
+          maskGroupInfo.textContent = selected.groupId ? `Csoport: ${badges.get(selected.groupId) ?? selected.groupId}` : "Nincs csoportban (\xF6n\xE1ll\xF3 k\xE1rtya)";
+        }
+        function updateControls() {
+          for (const [id, btn] of toolButtons) {
+            btn.classList.toggle("is-active", tool === id);
+          }
+          btnGroup.disabled = selectedIds.size < 2;
+          btnUngroup.disabled = !masks.some((m) => selectedIds.has(m.id) && m.groupId !== null);
+          btnDelete.disabled = selectedIds.size === 0;
+          btnUndo.disabled = undoStack.length === 0;
+          btnRedo.disabled = redoStack.length === 0;
+          const cardCount = new Set(masks.map((m) => m.groupId ? `g:${m.groupId}` : `m:${m.id}`)).size;
+          maskSummary.textContent = masks.length === 0 ? "Legal\xE1bb 1 maszk sz\xFCks\xE9ges a ment\xE9shez." : `${masks.length} maszk \u2192 ${cardCount} tanul\xF3k\xE1rtya`;
+          btnSave.disabled = saving || !hasImage || masks.length === 0;
+        }
+        function renderOverlay() {
+          stage.overlayLayer.replaceChildren();
+          const { width: w, height: h } = stage.getDimensions();
+          const handleR = Math.max(5, Math.min(w, h) * 9e-3);
+          if (draftRect) {
+            const x = Math.min(draftRect.start.x, draftRect.current.x) * w;
+            const y = Math.min(draftRect.start.y, draftRect.current.y) * h;
+            const rw = Math.abs(draftRect.current.x - draftRect.start.x) * w;
+            const rh = Math.abs(draftRect.current.y - draftRect.start.y) * h;
+            stage.overlayLayer.append(
+              svgEl("rect", {
+                x,
+                y,
+                width: rw,
+                height: rh,
+                class: "io-draft-shape"
+              })
+            );
+          }
+          if (draftPolygon.length > 0) {
+            const pts = pointerHover ? [...draftPolygon, pointerHover] : draftPolygon;
+            stage.overlayLayer.append(
+              svgEl("polyline", {
+                points: pts.map((p) => `${(p.x * w).toFixed(2)},${(p.y * h).toFixed(2)}`).join(" "),
+                class: "io-draft-shape"
+              })
+            );
+            for (let i = 0; i < draftPolygon.length; i++) {
+              const p = draftPolygon[i];
+              stage.overlayLayer.append(
+                svgEl("circle", {
+                  cx: p.x * w,
+                  cy: p.y * h,
+                  r: i === 0 ? handleR * 1.25 : handleR,
+                  class: i === 0 ? "io-handle-first" : "io-handle"
+                })
+              );
+            }
+          }
+          if (tool === "select" && selectedIds.size === 1) {
+            const id = [...selectedIds][0];
+            const m = masks.find((item) => item.id === id);
+            if (m?.kind === "rect") {
+              const rx = m.x * w;
+              const ry = m.y * h;
+              const rw = m.w * w;
+              const rh = m.h * h;
+              const handles = [
+                ["nw", rx, ry],
+                ["n", rx + rw / 2, ry],
+                ["ne", rx + rw, ry],
+                ["e", rx + rw, ry + rh / 2],
+                ["se", rx + rw, ry + rh],
+                ["s", rx + rw / 2, ry + rh],
+                ["sw", rx, ry + rh],
+                ["w", rx, ry + rh / 2]
+              ];
+              for (const [hKey, hx, hy] of handles) {
+                stage.overlayLayer.append(
+                  svgEl("rect", {
+                    x: hx - handleR,
+                    y: hy - handleR,
+                    width: handleR * 2,
+                    height: handleR * 2,
+                    class: "io-resize-handle",
+                    "data-resize-handle": hKey,
+                    "data-mask-id": m.id
+                  })
+                );
+              }
+            } else if (m?.kind === "polygon") {
+              for (let i = 0; i < m.points.length; i++) {
+                const pt = m.points[i];
+                stage.overlayLayer.append(
+                  svgEl("circle", {
+                    cx: pt.x * w,
+                    cy: pt.y * h,
+                    r: handleR,
+                    class: "io-vertex-handle",
+                    "data-vertex-index": i,
+                    "data-mask-id": m.id
+                  })
+                );
+              }
+            }
+          }
+        }
+        function renderAll() {
+          const badges = groupBadgeMap(masks);
+          stage.renderMasks(masks, (m) => ({
+            selected: selectedIds.has(m.id),
+            groupBadge: m.groupId ? badges.get(m.groupId) : void 0
+          }));
+          renderOverlay();
+          updateInspector();
+          updateControls();
+        }
+        maskLabelInput.addEventListener(
+          "input",
+          () => {
+            if (selectedIds.size !== 1) return;
+            const id = [...selectedIds][0];
+            const val = maskLabelInput.value;
+            masks = masks.map((m) => m.id === id ? { ...m, label: val || void 0 } : m);
+          },
+          { signal }
+        );
+        maskNoteInput.addEventListener(
+          "input",
+          () => {
+            if (selectedIds.size !== 1) return;
+            const id = [...selectedIds][0];
+            const val = maskNoteInput.value.slice(0, MAX_MASK_NOTE_LEN);
+            masks = masks.map((m) => m.id === id ? { ...m, note: val || void 0 } : m);
+            maskNoteCounter.textContent = `${val.length} / ${MAX_MASK_NOTE_LEN}`;
+          },
+          { signal }
+        );
+        async function loadFile(file, fallbackName) {
+          try {
+            showError("");
+            const prepared = await prepareImageForUpload(file);
+            if (signal.aborted) {
+              URL.revokeObjectURL(prepared.previewUrl);
+              return;
+            }
+            if (uploadedImage) {
+              URL.revokeObjectURL(uploadedImage.previewUrl);
+            }
+            if (acquiredExisting) {
+              acquiredExisting.release();
+              acquiredExisting = null;
+            }
+            uploadedImage = prepared;
+            imageWidth = prepared.width;
+            imageHeight = prepared.height;
+            hasImage = true;
+            stageHost.hidden = false;
+            dropHint.hidden = true;
+            btnReplaceImg.textContent = "K\xE9p cser\xE9je\u2026";
+            imgInfo.textContent = `${imageWidth} \xD7 ${imageHeight} px`;
+            stage.setImage(prepared.previewUrl, imageWidth, imageHeight);
+            if (!titleInput.value.trim() && fallbackName) {
+              titleInput.value = fallbackName.replace(/\.[^.]+$/, "").slice(0, 200);
+            }
+            renderAll();
+          } catch (cause) {
+            showError(cause instanceof Error ? cause.message : String(cause));
+          }
+        }
+        fileInput.addEventListener(
+          "change",
+          () => {
+            const file = fileInput.files?.[0];
+            fileInput.value = "";
+            if (file) void loadFile(file, file.name);
+          },
+          { signal }
+        );
+        root.addEventListener(
+          "dragover",
+          (event) => {
+            event.preventDefault();
+            root.classList.add("is-dragover");
+          },
+          { signal }
+        );
+        root.addEventListener(
+          "dragleave",
+          () => {
+            root.classList.remove("is-dragover");
+          },
+          { signal }
+        );
+        root.addEventListener(
+          "drop",
+          (event) => {
+            event.preventDefault();
+            root.classList.remove("is-dragover");
+            const file = extractImageFileFromDrop(event);
+            if (file) void loadFile(file, file.name);
+          },
+          { signal }
+        );
+        window.addEventListener(
+          "paste",
+          (event) => {
+            if (signal.aborted) return;
+            if (isEditableTarget(event.target)) return;
+            const file = extractImageFileFromClipboard(event);
+            if (file) {
+              event.preventDefault();
+              void loadFile(file, "V\xE1g\xF3lap k\xE9p");
+            }
+          },
+          { signal }
+        );
+        stage.svg.addEventListener(
+          "pointerdown",
+          (event) => {
+            if (!hasImage || event.button !== 0 || tool === "pan") return;
+            const target = event.target;
+            const pt = stage.clientToNormalized(event.clientX, event.clientY);
+            if (tool === "rect") {
+              event.preventDefault();
+              draftRect = { start: pt, current: pt };
+              stage.svg.setPointerCapture(event.pointerId);
+              renderOverlay();
+              return;
+            }
+            if (tool === "polygon") {
+              event.preventDefault();
+              if (draftPolygon.length >= 3) {
+                const first = draftPolygon[0];
+                const dx = (pt.x - first.x) * imageWidth;
+                const dy = (pt.y - first.y) * imageHeight;
+                const thresh = Math.max(12, Math.min(imageWidth, imageHeight) * 0.02);
+                if (Math.hypot(dx, dy) <= thresh) {
+                  commitPolygon();
+                  return;
+                }
+              }
+              draftPolygon = [...draftPolygon, pt];
+              renderOverlay();
+              return;
+            }
+            if (tool === "select") {
+              event.preventDefault();
+              const resizeHandle = target?.getAttribute("data-resize-handle");
+              const handleMaskId = target?.getAttribute("data-mask-id");
+              if (resizeHandle && handleMaskId) {
+                const m = masks.find((item) => item.id === handleMaskId);
+                if (m?.kind === "rect") {
+                  dragOp = { kind: "resize", maskId: m.id, handle: resizeHandle, origRect: { ...m }, moved: false };
+                  stage.svg.setPointerCapture(event.pointerId);
+                  return;
+                }
+              }
+              const vIdxStr = target?.getAttribute("data-vertex-index");
+              if (vIdxStr !== null && vIdxStr !== void 0 && handleMaskId) {
+                const m = masks.find((item) => item.id === handleMaskId);
+                const vIdx = Number(vIdxStr);
+                if (m?.kind === "polygon" && Number.isInteger(vIdx)) {
+                  dragOp = {
+                    kind: "vertex",
+                    maskId: m.id,
+                    vertexIndex: vIdx,
+                    origPoly: { ...m, points: m.points.map((p) => ({ ...p })) },
+                    moved: false
+                  };
+                  stage.svg.setPointerCapture(event.pointerId);
+                  return;
+                }
+              }
+              let hit = null;
+              for (let i = masks.length - 1; i >= 0; i--) {
+                if (pointInMask(pt, masks[i])) {
+                  hit = masks[i];
+                  break;
+                }
+              }
+              if (hit) {
+                if (event.shiftKey) {
+                  if (selectedIds.has(hit.id)) selectedIds.delete(hit.id);
+                  else selectedIds.add(hit.id);
+                } else if (!selectedIds.has(hit.id)) {
+                  selectedIds = /* @__PURE__ */ new Set([hit.id]);
+                }
+                dragOp = { kind: "move", startPt: pt, originMasks: cloneMasks(masks), moved: false };
+                stage.svg.setPointerCapture(event.pointerId);
+              } else {
+                selectedIds.clear();
+              }
+              renderAll();
+            }
+          },
+          { signal }
+        );
+        stage.svg.addEventListener(
+          "pointermove",
+          (event) => {
+            if (!hasImage) return;
+            const pt = stage.clientToNormalized(event.clientX, event.clientY);
+            if (tool === "polygon" && draftPolygon.length > 0) {
+              pointerHover = pt;
+              renderOverlay();
+              return;
+            }
+            if (draftRect) {
+              draftRect = { ...draftRect, current: pt };
+              renderOverlay();
+              return;
+            }
+            if (!dragOp) return;
+            if (dragOp.kind === "move") {
+              const dx = pt.x - dragOp.startPt.x;
+              const dy = pt.y - dragOp.startPt.y;
+              if (!dragOp.moved && Math.hypot(dx, dy) > 1e-3) {
+                pushHistory();
+                dragOp.moved = true;
+              }
+              if (!dragOp.moved) return;
+              masks = dragOp.originMasks.map((orig) => {
+                if (!selectedIds.has(orig.id)) return orig;
+                if (orig.kind === "rect") {
+                  const nx = Math.min(1 - orig.w, Math.max(0, orig.x + dx));
+                  const ny = Math.min(1 - orig.h, Math.max(0, orig.y + dy));
+                  return { ...orig, x: nx, y: ny };
+                }
+                let minX = 1;
+                let maxX = 0;
+                let minY = 1;
+                let maxY = 0;
+                for (const p of orig.points) {
+                  if (p.x < minX) minX = p.x;
+                  if (p.x > maxX) maxX = p.x;
+                  if (p.y < minY) minY = p.y;
+                  if (p.y > maxY) maxY = p.y;
+                }
+                const cdx = Math.min(1 - maxX, Math.max(-minX, dx));
+                const cdy = Math.min(1 - maxY, Math.max(-minY, dy));
+                return { ...orig, points: orig.points.map((p) => ({ x: p.x + cdx, y: p.y + cdy })) };
+              });
+              renderAll();
+              return;
+            }
+            if (dragOp.kind === "resize") {
+              if (!dragOp.moved) {
+                pushHistory();
+                dragOp.moved = true;
+              }
+              const r = dragOp.origRect;
+              let x1 = r.x;
+              let y1 = r.y;
+              let x2 = r.x + r.w;
+              let y2 = r.y + r.h;
+              const h = dragOp.handle;
+              if (h.includes("w")) x1 = Math.min(x2 - MIN_RECT_DIM, clamp01(pt.x));
+              if (h.includes("e")) x2 = Math.max(x1 + MIN_RECT_DIM, clamp01(pt.x));
+              if (h.includes("n")) y1 = Math.min(y2 - MIN_RECT_DIM, clamp01(pt.y));
+              if (h.includes("s")) y2 = Math.max(y1 + MIN_RECT_DIM, clamp01(pt.y));
+              const targetMaskId = dragOp.maskId;
+              masks = masks.map(
+                (m) => m.id === targetMaskId && m.kind === "rect" ? { ...m, x: x1, y: y1, w: x2 - x1, h: y2 - y1 } : m
+              );
+              renderAll();
+              return;
+            }
+            if (dragOp.kind === "vertex") {
+              if (!dragOp.moved) {
+                pushHistory();
+                dragOp.moved = true;
+              }
+              const targetMaskId = dragOp.maskId;
+              const vIdx = dragOp.vertexIndex;
+              masks = masks.map((m) => {
+                if (m.id !== targetMaskId || m.kind !== "polygon") return m;
+                const nextPts = m.points.map((p, i) => i === vIdx ? { x: clamp01(pt.x), y: clamp01(pt.y) } : p);
+                return { ...m, points: nextPts };
+              });
+              renderAll();
+            }
+          },
+          { signal }
+        );
+        const finishPointer = (event) => {
+          if (draftRect) {
+            const x = clamp01(Math.min(draftRect.start.x, draftRect.current.x));
+            const y = clamp01(Math.min(draftRect.start.y, draftRect.current.y));
+            const w = Math.min(1 - x, Math.abs(draftRect.current.x - draftRect.start.x));
+            const h = Math.min(1 - y, Math.abs(draftRect.current.y - draftRect.start.y));
+            draftRect = null;
+            if (w >= MIN_RECT_DIM && h >= MIN_RECT_DIM) {
+              pushHistory();
+              const id = `m-${crypto.randomUUID().slice(0, 8)}`;
+              const rect = { id, kind: "rect", x, y, w, h, groupId: null, order: nextOrder() };
+              masks = [...masks, rect];
+              selectedIds = /* @__PURE__ */ new Set([id]);
+              showError("");
+            }
+            if (stage.svg.hasPointerCapture(event.pointerId)) {
+              stage.svg.releasePointerCapture(event.pointerId);
+            }
+            renderAll();
+            return;
+          }
+          if (dragOp) {
+            dragOp = null;
+            if (stage.svg.hasPointerCapture(event.pointerId)) {
+              stage.svg.releasePointerCapture(event.pointerId);
+            }
+          }
+        };
+        stage.svg.addEventListener("pointerup", finishPointer, { signal });
+        stage.svg.addEventListener("pointercancel", finishPointer, { signal });
+        stage.svg.addEventListener(
+          "dblclick",
+          (event) => {
+            if (tool === "polygon" && draftPolygon.length >= 3) {
+              event.preventDefault();
+              commitPolygon();
+            }
+          },
+          { signal }
+        );
+        const handleKeyDownCapture = (event) => {
+          if (signal.aborted) return;
+          if (event.key === "Escape") {
+            if (draftPolygon.length > 0) {
+              event.preventDefault();
+              event.stopPropagation();
+              draftPolygon = [];
+              pointerHover = null;
+              renderAll();
+              return;
+            }
+            if (draftRect) {
+              event.preventDefault();
+              event.stopPropagation();
+              draftRect = null;
+              renderOverlay();
+              return;
+            }
+            if (selectedIds.size > 0 && !isEditableTarget(event.target)) {
+              event.preventDefault();
+              event.stopPropagation();
+              selectedIds.clear();
+              renderAll();
+              return;
+            }
+            return;
+          }
+          if (isEditableTarget(event.target)) return;
+          const mod = event.ctrlKey || event.metaKey;
+          if (mod && event.key.toLowerCase() === "z") {
+            event.preventDefault();
+            if (event.shiftKey) redo();
+            else undo();
+            return;
+          }
+          if (mod && event.key.toLowerCase() === "y") {
+            event.preventDefault();
+            redo();
+            return;
+          }
+          if (mod || event.altKey) return;
+          const key = event.key.toLowerCase();
+          if (key === "v") {
+            event.preventDefault();
+            setTool("select");
+          } else if (key === "r") {
+            event.preventDefault();
+            setTool("rect");
+          } else if (key === "p") {
+            event.preventDefault();
+            setTool("polygon");
+          } else if (key === "h") {
+            event.preventDefault();
+            setTool("pan");
+          } else if (key === "g") {
+            event.preventDefault();
+            groupSelected();
+          } else if (key === "u") {
+            event.preventDefault();
+            ungroupSelected();
+          } else if (key === "enter" && tool === "polygon" && draftPolygon.length >= 3) {
+            event.preventDefault();
+            commitPolygon();
+          } else if (event.key === "Delete" || event.key === "Backspace") {
+            if (selectedIds.size > 0) {
+              event.preventDefault();
+              deleteSelected();
+            }
+          }
+        };
+        container.addEventListener("keydown", handleKeyDownCapture, { capture: true, signal });
+        btnSave.addEventListener(
+          "click",
+          async () => {
+            if (saving || signal.aborted) return;
+            try {
+              showError("");
+              if (!hasImage) throw new Error("El\u0151bb v\xE1lassz ki egy k\xE9pet.");
+              const deckId = deckSelect.value;
+              if (!deckId) throw new Error("V\xE1lassz egy paklit.");
+              const meta = validateNoteMetadata(titleInput.value, imageWidth, imageHeight);
+              const validMasks = validateMasks(masks);
+              saving = true;
+              updateControls();
+              const payload = {
+                ...existingNote ? { id: existingNote.id } : {},
+                deckId,
+                title: meta.title,
+                mode: modeSelect.value,
+                masks: validMasks,
+                ...uploadedImage ? {
+                  image: {
+                    base64: uploadedImage.base64,
+                    width: uploadedImage.width,
+                    height: uploadedImage.height
+                  }
+                } : {}
+              };
+              const result = await ctx.call("save-note", payload);
+              if (signal.aborted) return;
+              onSaved(result.state, result.noteId);
+              handle?.dispose();
+            } catch (cause) {
+              showError(cause instanceof Error ? cause.message : String(cause));
+            } finally {
+              saving = false;
+              if (!signal.aborted) updateControls();
+            }
+          },
+          { signal }
+        );
+        if (existingNote) {
+          void imageCache.acquireImageUrl(existingNote.imageId).then((acquired) => {
+            if (signal.aborted) {
+              acquired.release();
+              return;
+            }
+            acquiredExisting = acquired;
+            stage.setImage(acquired.url, existingNote.imageWidth, existingNote.imageHeight);
+            renderAll();
+          }).catch((cause) => {
+            showError(cause instanceof Error ? cause.message : String(cause));
+          });
+        }
+        renderAll();
+        return () => {
+          scope.abort();
+          if (acquiredExisting) {
+            acquiredExisting.release();
+            acquiredExisting = null;
+          }
+          if (uploadedImage) {
+            URL.revokeObjectURL(uploadedImage.previewUrl);
+            uploadedImage = null;
+          }
+          stage.clearImage();
+          root.remove();
+        };
+      }
+    },
+    { signal: parentSignal }
+  );
+  return handle;
+}
+
+// src/icons.ts
+var ICON_OCCLUSION = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="6" y="7" width="5" height="4" rx="0.8" fill="currentColor" opacity="0.35"/><rect x="13" y="13" width="5" height="4" rx="0.8" fill="currentColor" opacity="0.35"/><path d="M6 15l3-3 2 2 4-4 3 3"/></svg>';
+var ICON_PLUS = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
+var ICON_PLAY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
+var ICON_PRACTICE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12a8 8 0 0 1 13.66-5.66L20 8.5"/><path d="M20 4v4.5h-4.5"/><path d="M20 12a8 8 0 0 1-13.66 5.66L4 15.5"/><path d="M4 20v-4.5h4.5"/></svg>';
+var ICON_TRASH = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/></svg>';
+var ICON_SETTINGS = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c0 .66.39 1.26 1 1.51.17.07.35.1.54.1H21a2 2 0 0 1 0 4h-.09c-.66 0-1.26.39-1.51 1Z"/></svg>';
+
+// src/review.ts
+function lifetime2(...parents) {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  const valid = parents.filter((p) => Boolean(p));
+  for (const parent of valid) {
+    if (parent.aborted) abort();
+    else parent.addEventListener("abort", abort, { once: true });
+  }
+  controller.signal.addEventListener(
+    "abort",
+    () => {
+      for (const parent of valid) parent.removeEventListener("abort", abort);
+    },
+    { once: true }
+  );
+  if (controller.signal.aborted) {
+    for (const parent of valid) parent.removeEventListener("abort", abort);
+  }
+  return controller;
+}
+function el2(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== void 0) node.textContent = text;
+  return node;
+}
+function isEditableTarget2(target) {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+var RATINGS = [
+  { value: 1, label: "\xDAjra", key: "1", cls: "io-rate-again" },
+  { value: 2, label: "Neh\xE9z", key: "2", cls: "io-rate-hard" },
+  { value: 3, label: "J\xF3", key: "3", cls: "io-rate-good" },
+  { value: 4, label: "K\xF6nny\u0171", key: "4", cls: "io-rate-easy" }
+];
+function openReviewSurface(options) {
+  const { ctx, parentSignal, imageCache, mode, deckId, noteId, title, onStateChanged } = options;
+  const isPractice = mode === "practice";
+  const handle = ctx.ui.openSurface(
+    {
+      title: title ?? (isPractice ? "K\xE9pkitakar\xE1s \u2014 Gyakorl\xF3 m\xF3d" : "K\xE9pkitakar\xE1s \u2014 Ism\xE9tl\xE9s"),
+      background: "opaque",
+      content: (container, hostSignal) => {
+        const scope = lifetime2(parentSignal, hostSignal, ctx.signal);
+        const signal = scope.signal;
+        const root = el2("div", `io-root io-surface io-review-surface${isPractice ? " io-practice-mode" : ""}`);
+        root.tabIndex = -1;
+        root.setAttribute("data-plugin-initial-focus", "");
+        const header = el2("header", "io-surface-header");
+        const titleEl = el2("h2", "io-surface-title", isPractice ? "Gyakorl\xF3 m\xF3d" : "FSRS-6 Ism\xE9tl\xE9s");
+        const counterEl = el2("span", "io-muted io-review-counter", "Bet\xF6lt\xE9s\u2026");
+        const controls = el2("div", "io-toolbar-group");
+        const btnToggleMasks = el2("button", "io-btn io-btn-sm", "Maszkok ki/be (T)");
+        btnToggleMasks.type = "button";
+        const btnZoomOut = el2("button", "io-btn io-btn-sm", "\u2212");
+        btnZoomOut.type = "button";
+        const zoomLabel = el2("span", "io-zoom-label", "100%");
+        const btnZoomIn = el2("button", "io-btn io-btn-sm", "+");
+        btnZoomIn.type = "button";
+        const btnFit = el2("button", "io-btn io-btn-sm", "Igaz\xEDt\xE1s");
+        btnFit.type = "button";
+        controls.append(btnToggleMasks, btnZoomOut, zoomLabel, btnZoomIn, btnFit);
+        header.append(titleEl, counterEl, controls);
+        const practiceBanner = isPractice ? el2("p", "io-practice-banner", "Gyakorl\xF3 m\xF3d: az itt l\xE1tott k\xE1rty\xE1k nem m\xF3dos\xEDtj\xE1k az FSRS-6 \xFCtemez\xE9st.") : null;
+        const stageWrap = el2("div", "io-review-stage-wrap");
+        const emptyBox = el2("div", "io-review-empty");
+        emptyBox.hidden = true;
+        const stage = new SvgStage({
+          container: stageWrap,
+          signal,
+          interactivePan: true,
+          onTransformChange: (t) => {
+            zoomLabel.textContent = `${Math.round(t.zoom * 100)}%`;
+          }
+        });
+        stage.setPanToolActive(true);
+        btnZoomOut.addEventListener("click", () => stage.zoomBy(1 / 1.25), { signal });
+        btnZoomIn.addEventListener("click", () => stage.zoomBy(1.25), { signal });
+        btnFit.addEventListener("click", () => stage.fitToView(), { signal });
+        const noteCallout = el2("div", "io-review-note-callout");
+        noteCallout.hidden = true;
+        const footer = el2("footer", "io-review-footer");
+        const actionRow = el2("div", "io-review-actions");
+        const errorBox = el2("p", "io-error");
+        errorBox.setAttribute("role", "alert");
+        footer.append(noteCallout, actionRow, errorBox);
+        root.append(header);
+        if (practiceBanner) root.append(practiceBanner);
+        root.append(stageWrap, emptyBox, footer);
+        container.append(root);
+        let currentTicket = null;
+        let practiceItems = [];
+        let practiceIndex = 0;
+        let currentCard = null;
+        let currentNote = null;
+        let currentImage = null;
+        let actionsRenderScope = null;
+        let revealed = false;
+        let toggleAllHidden = false;
+        let busy = false;
+        let pendingRequestIds = /* @__PURE__ */ new Map();
+        function releaseCurrentImage() {
+          if (currentImage) {
+            currentImage.release();
+            currentImage = null;
+          }
+        }
+        function showError(msg) {
+          if (!signal.aborted) errorBox.textContent = msg;
+        }
+        function renderNoteCallout() {
+          noteCallout.replaceChildren();
+          if (!revealed || !currentNote || !currentCard) {
+            noteCallout.hidden = true;
+            return;
+          }
+          const matching = currentNote.masks.filter(
+            (m) => getMaskTargetKey(m) === currentCard.targetKey && (m.label || m.note)
+          );
+          if (matching.length === 0) {
+            noteCallout.hidden = true;
+            return;
+          }
+          for (const m of matching) {
+            if (m.label) noteCallout.append(el2("strong", "io-callout-label", m.label));
+            if (m.note) noteCallout.append(el2("p", "io-callout-note", m.note));
+          }
+          noteCallout.hidden = false;
+        }
+        function renderStageMasks() {
+          if (!currentNote || !currentCard) return;
+          stage.renderMasks(currentNote.masks, (m) => ({
+            visualState: getMaskVisibility(
+              m,
+              currentCard.targetKey,
+              currentNote.mode,
+              revealed,
+              toggleAllHidden
+            )
+          }));
+          btnToggleMasks.classList.toggle("is-active", toggleAllHidden);
+          renderNoteCallout();
+        }
+        function renderActions() {
+          actionsRenderScope?.abort();
+          actionsRenderScope = lifetime2(signal);
+          const actionSignal = actionsRenderScope.signal;
+          actionRow.replaceChildren();
+          if (!currentCard || !currentNote) return;
+          if (!revealed) {
+            const btnReveal = el2("button", "io-btn io-btn-primary io-btn-lg", "V\xE1lasz felfed\xE9se (Space)");
+            btnReveal.type = "button";
+            btnReveal.disabled = busy;
+            btnReveal.addEventListener("click", () => revealAnswer(), { signal: actionSignal });
+            actionRow.append(btnReveal);
+            return;
+          }
+          if (isPractice) {
+            const isLast = practiceIndex >= practiceItems.length - 1;
+            const btnNext = el2(
+              "button",
+              "io-btn io-btn-primary io-btn-lg",
+              isLast ? "Gyakorl\xE1s befejez\xE9se (Space)" : "K\xF6vetkez\u0151 k\xE1rtya (Space)"
+            );
+            btnNext.type = "button";
+            btnNext.addEventListener("click", () => advancePractice(), { signal: actionSignal });
+            actionRow.append(btnNext);
+            return;
+          }
+          if (!currentTicket) return;
+          for (const r of RATINGS) {
+            const wrap = el2("div", "io-rating-col");
+            const btn = el2("button", `io-btn io-rate-btn ${r.cls}`);
+            btn.type = "button";
+            btn.disabled = busy;
+            btn.append(
+              el2("span", "io-rate-label", r.label),
+              el2("span", "io-rate-interval", formatIntervalHu(currentTicket.intervals[r.value]))
+            );
+            btn.addEventListener("click", () => void submitRating(r.value), { signal: actionSignal });
+            wrap.append(btn, el2("span", "io-shortcut-hint", r.key));
+            actionRow.append(wrap);
+          }
+        }
+        function revealAnswer() {
+          if (!currentCard || revealed || busy) return;
+          revealed = true;
+          renderStageMasks();
+          renderActions();
+        }
+        async function showItem(card, note, counterText) {
+          currentCard = card;
+          currentNote = note;
+          revealed = false;
+          toggleAllHidden = false;
+          pendingRequestIds.clear();
+          showError("");
+          titleEl.textContent = note.title;
+          counterEl.textContent = counterText;
+          emptyBox.hidden = true;
+          stageWrap.hidden = false;
+          releaseCurrentImage();
+          try {
+            const acquired = await imageCache.acquireImageUrl(note.imageId);
+            if (signal.aborted || currentCard?.id !== card.id) {
+              acquired.release();
+              return;
+            }
+            currentImage = acquired;
+            stage.setImage(acquired.url, note.imageWidth, note.imageHeight);
+            renderStageMasks();
+            renderActions();
+          } catch (cause) {
+            showError(cause instanceof Error ? cause.message : String(cause));
+          }
+        }
+        function showEmpty(heading, detail) {
+          releaseCurrentImage();
+          stage.clearImage();
+          currentCard = null;
+          currentNote = null;
+          currentTicket = null;
+          revealed = false;
+          stageWrap.hidden = true;
+          noteCallout.hidden = true;
+          actionsRenderScope?.abort();
+          actionsRenderScope = null;
+          actionRow.replaceChildren();
+          emptyBox.replaceChildren(
+            el2("h3", "io-empty-title", heading),
+            el2("p", "io-muted", detail)
+          );
+          emptyBox.hidden = false;
+          counterEl.textContent = "";
+        }
+        async function loadNextFsrs() {
+          if (signal.aborted) return;
+          busy = true;
+          try {
+            const res = await ctx.call("next-review", { deckId, noteId });
+            if (signal.aborted) return;
+            busy = false;
+            if (!res.item) {
+              currentTicket = null;
+              const detail = res.nextDueAt ? `K\xF6vetkez\u0151 esed\xE9kes k\xE1rtya: ${formatIntervalHu(Math.max(0, res.nextDueAt - Date.now()))} m\xFAlva.` : "Nincs t\xF6bb esed\xE9kes k\xE1rtya ebben a n\xE9zetben.";
+              showEmpty("M\xE1ra minden esed\xE9kes k\xE1rty\xE1val v\xE9gezt\xE9l!", detail);
+              return;
+            }
+            currentTicket = res.item;
+            await showItem(res.item.card, res.item.note, `H\xE1tral\xE9v\u0151: ${res.remainingDue}`);
+          } catch (cause) {
+            busy = false;
+            showError(cause instanceof Error ? cause.message : String(cause));
+          }
+        }
+        async function submitRating(rating) {
+          if (busy || !currentTicket || !currentCard || signal.aborted) return;
+          busy = true;
+          renderActions();
+          showError("");
+          let reqId = pendingRequestIds.get(rating);
+          if (!reqId) {
+            reqId = crypto.randomUUID();
+            pendingRequestIds.set(rating, reqId);
+          }
+          try {
+            const res = await ctx.call("rate-card", {
+              cardId: currentCard.id,
+              rating,
+              requestId: reqId,
+              ticketId: currentTicket.ticketId
+            });
+            if (signal.aborted) return;
+            onStateChanged(res.state);
+            busy = false;
+            await loadNextFsrs();
+          } catch (cause) {
+            busy = false;
+            showError(cause instanceof Error ? cause.message : String(cause));
+            renderActions();
+          }
+        }
+        async function loadPractice() {
+          if (signal.aborted) return;
+          try {
+            const res = await ctx.call("get-practice-queue", { deckId, noteId });
+            if (signal.aborted) return;
+            practiceItems = res.items;
+            practiceIndex = 0;
+            if (practiceItems.length === 0) {
+              showEmpty("Nincs gyakorolhat\xF3 k\xE1rtya", "Hozz l\xE9tre legal\xE1bb egy k\xE9pkitakar\xE1s k\xE1rty\xE1t a gyakorl\xE1shoz.");
+              return;
+            }
+            const first = practiceItems[0];
+            await showItem(first.card, first.note, `1 / ${practiceItems.length}`);
+          } catch (cause) {
+            showError(cause instanceof Error ? cause.message : String(cause));
+          }
+        }
+        function advancePractice() {
+          if (signal.aborted) return;
+          practiceIndex += 1;
+          const next = practiceItems[practiceIndex];
+          if (!next) {
+            showEmpty("Gyakorl\xE1s k\xE9sz!", `Mind a(z) ${practiceItems.length} k\xE1rty\xE1t \xE1tn\xE9zted.`);
+            return;
+          }
+          void showItem(next.card, next.note, `${practiceIndex + 1} / ${practiceItems.length}`);
+        }
+        btnToggleMasks.addEventListener(
+          "click",
+          () => {
+            if (!currentCard) return;
+            toggleAllHidden = !toggleAllHidden;
+            renderStageMasks();
+          },
+          { signal }
+        );
+        window.addEventListener(
+          "keydown",
+          (event) => {
+            if (signal.aborted || isEditableTarget2(event.target)) return;
+            if (event.ctrlKey || event.metaKey || event.altKey) return;
+            if (event.code === "Space") {
+              if (!currentCard) return;
+              event.preventDefault();
+              if (!revealed) {
+                revealAnswer();
+              } else if (isPractice) {
+                advancePractice();
+              }
+              return;
+            }
+            if (event.key.toLowerCase() === "t" && currentCard) {
+              event.preventDefault();
+              toggleAllHidden = !toggleAllHidden;
+              renderStageMasks();
+              return;
+            }
+            if (!isPractice && revealed && !busy && currentTicket) {
+              if (event.key === "1" || event.key === "2" || event.key === "3" || event.key === "4") {
+                event.preventDefault();
+                void submitRating(Number(event.key));
+              }
+            }
+          },
+          { signal }
+        );
+        if (isPractice) {
+          void loadPractice();
+        } else {
+          void loadNextFsrs();
+        }
+        return () => {
+          actionsRenderScope?.abort();
+          scope.abort();
+          releaseCurrentImage();
+          stage.clearImage();
+          root.remove();
+        };
+      }
+    },
+    { signal: parentSignal }
+  );
+  return handle;
+}
+
+// src/main.ts
+function el3(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== void 0) node.textContent = text;
+  return node;
+}
+function errorMessage(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+function lifetime3(...parents) {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  const valid = parents.filter((p) => Boolean(p));
+  for (const parent of valid) {
+    if (parent.aborted) abort();
+    else parent.addEventListener("abort", abort, { once: true });
+  }
+  controller.signal.addEventListener(
+    "abort",
+    () => {
+      for (const parent of valid) parent.removeEventListener("abort", abort);
+    },
+    { once: true }
+  );
+  if (controller.signal.aborted) {
+    for (const parent of valid) parent.removeEventListener("abort", abort);
+  }
+  return controller;
+}
+function parseStepsInput(text) {
+  const parts = text.trim().split(/[\s,]+/).filter(Boolean);
+  if (parts.length === 0) {
+    throw new Error("Adj meg legal\xE1bb egy tanul\xE1si l\xE9p\xE9st (pl. 1m 10m).");
+  }
+  const values = parts.map((part) => {
+    const match = /^(\d+)(m|h)?$/i.exec(part);
+    if (!match) {
+      throw new Error("Eg\xE9sz perceket adj meg sz\xF3k\xF6z\xF6kkel elv\xE1lasztva (pl. 1m 10m vagy 1 10).");
+    }
+    const num = Number(match[1]);
+    return match[2]?.toLowerCase() === "h" ? num * 60 : num;
+  });
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (!Number.isSafeInteger(v) || v <= 0 || v >= 1440) {
+      throw new Error("Minden l\xE9p\xE9s 1 \xE9s 1439 perc k\xF6z\xF6tti eg\xE9sz sz\xE1m lehet.");
+    }
+    if (i > 0 && v <= values[i - 1]) {
+      throw new Error("A l\xE9p\xE9seknek szigor\xFAan n\xF6vekv\u0151 sorrendben kell \xE1llniuk.");
+    }
+  }
+  return values;
+}
+function activate(ctx) {
+  const imageCache = new ImageUrlCache(ctx, 60);
+  let snapshot = null;
+  let refreshing = null;
+  let refreshAgain = false;
+  const observers = /* @__PURE__ */ new Set();
+  const registrations = [];
+  const publish = (next) => {
+    if (!next || ctx.signal.aborted) return;
+    if (snapshot && next.revision < snapshot.revision) return;
+    snapshot = next;
+    for (const fn of observers) fn(next);
+  };
+  const reportError = (err) => {
+    const msg = errorMessage(err);
+    for (const fn of observers) fn(null, msg);
+  };
+  const refresh = () => {
+    if (!observers.size || ctx.signal.aborted) return Promise.resolve();
+    if (refreshing) {
+      refreshAgain = true;
+      return refreshing;
+    }
+    refreshing = (async () => {
+      do {
+        refreshAgain = false;
+        try {
+          const state = await ctx.call("get-state");
+          if (observers.size && !ctx.signal.aborted) publish(state);
+        } catch (err) {
+          if (observers.size && !ctx.signal.aborted) reportError(err);
+        }
+      } while (refreshAgain && observers.size && !ctx.signal.aborted);
+    })().finally(() => {
+      refreshing = null;
+    });
+    return refreshing;
+  };
+  const observe = (fn, signal) => {
+    observers.add(fn);
+    signal.addEventListener("abort", () => observers.delete(fn), { once: true });
+    if (snapshot) fn(snapshot);
+    void refresh();
+  };
+  function widget(handle, signal) {
+    if (signal.aborted) handle.dispose();
+    else signal.addEventListener("abort", () => handle.dispose(), { once: true });
+    return handle;
+  }
+  function mountHostButton(parent, label, action, signal, opts = {}) {
+    const slot = el3("span", "io-btn-slot");
+    parent.append(slot);
+    let pending = false;
+    let disabled = Boolean(opts.disabled);
+    const handle = widget(
+      ctx.ui.mountButton(
+        slot,
+        {
+          label,
+          size: "sm",
+          variant: "outline",
+          ...opts,
+          onClick: async () => {
+            if (pending || signal.aborted || disabled) return;
+            pending = true;
+            handle.update({ disabled: true });
+            try {
+              await action();
+            } finally {
+              pending = false;
+              if (!signal.aborted) handle.update({ disabled });
+            }
+          }
+        },
+        { signal }
+      ),
+      signal
+    );
+    return {
+      update(props) {
+        if (Object.prototype.hasOwnProperty.call(props, "disabled")) {
+          disabled = Boolean(props.disabled);
+        }
+        handle.update({ ...props, disabled: pending || disabled });
+      },
+      dispose: () => handle.dispose()
+    };
+  }
+  function openFormDialog(title, parentSignal, build, closeLabel = "M\xE9gse") {
+    let handle = null;
+    handle = ctx.ui.openDialog(
+      {
+        title,
+        content: (container, hostSignal) => {
+          const scope = lifetime3(parentSignal, hostSignal, ctx.signal);
+          const root = el3("div", "io-root io-dialog");
+          const heading = el3("h2", "io-dialog-heading", title);
+          const errEl = el3("p", "io-error");
+          errEl.setAttribute("role", "alert");
+          const actions = el3("div", "io-actions");
+          root.append(heading);
+          container.append(root);
+          const run = (fn) => async () => {
+            try {
+              errEl.textContent = "";
+              await fn();
+            } catch (cause) {
+              if (!scope.signal.aborted) errEl.textContent = errorMessage(cause);
+            }
+          };
+          build({
+            root,
+            actions,
+            signal: scope.signal,
+            run,
+            close: () => handle?.dispose()
+          });
+          root.append(errEl, actions);
+          mountHostButton(actions, closeLabel, () => handle?.dispose(), scope.signal, { variant: "ghost" });
+          return () => {
+            scope.abort();
+            root.remove();
+          };
+        }
+      },
+      { signal: parentSignal }
+    );
+    return widget(handle, parentSignal);
+  }
+  function openDeckDialog(deck, signal, onCreated) {
+    openFormDialog(deck ? "Pakli be\xE1ll\xEDt\xE1sai" : "\xDAj pakli l\xE9trehoz\xE1sa", signal, ({ root, actions, signal: ds, run, close }) => {
+      const nameWrap = el3("label", "io-field");
+      const nameInput = el3("input", "io-input");
+      nameInput.type = "text";
+      nameInput.maxLength = 120;
+      nameInput.placeholder = "Pl. F\xF6ldrajz \u2014 Eur\xF3pa";
+      nameInput.value = deck?.name ?? "";
+      nameWrap.append(el3("span", "io-label", "Pakli neve"), nameInput);
+      const limitWrap = el3("label", "io-field");
+      const limitInput = el3("input", "io-input");
+      limitInput.type = "number";
+      limitInput.min = "0";
+      limitInput.max = "10000";
+      limitInput.step = "1";
+      limitInput.value = String(deck?.newLimit ?? snapshot?.settings.defaultNewLimit ?? 20);
+      limitWrap.append(el3("span", "io-label", "Napi \xFAj k\xE1rtya limit"), limitInput);
+      root.append(nameWrap, limitWrap);
+      mountHostButton(
+        actions,
+        deck ? "Ment\xE9s" : "L\xE9trehoz\xE1s",
+        run(async () => {
+          const trimmed = nameInput.value.trim();
+          if (!trimmed) throw new Error("Add meg a pakli nev\xE9t.");
+          const newLimit = Number(limitInput.value);
+          if (!Number.isInteger(newLimit) || newLimit < 0) {
+            throw new Error("A napi limit 0 vagy nagyobb eg\xE9sz sz\xE1m lehet.");
+          }
+          const nextState = deck ? await ctx.call("save-deck", { id: deck.id, name: trimmed, newLimit }) : await ctx.call("create-deck", { name: trimmed, newLimit });
+          if (ds.aborted) return;
+          publish(nextState);
+          close();
+          if (!deck && onCreated) {
+            const newest = nextState.decks[nextState.decks.length - 1];
+            if (newest) onCreated(newest.id);
+          }
+        }),
+        ds,
+        { variant: "default" }
+      );
+      if (deck) {
+        mountHostButton(
+          actions,
+          "Pakli t\xF6rl\xE9se\u2026",
+          () => {
+            close();
+            openDeleteDeckDialog(deck, signal);
+          },
+          ds,
+          { variant: "destructive", icon: ICON_TRASH }
+        );
+      }
+    });
+  }
+  function openDeleteDeckDialog(deck, signal) {
+    openFormDialog("Pakli t\xF6rl\xE9se?", signal, ({ root, actions, signal: ds, run, close }) => {
+      root.append(
+        el3(
+          "p",
+          "io-muted",
+          `Biztosan t\xF6rl\xF6d a(z) \u201E${deck.name}\u201D paklit, az \xF6sszes benne l\xE9v\u0151 k\xE9pet \xE9s k\xE1rty\xE1t? A kor\xE1bbi ism\xE9tl\xE9si napl\xF3 megmarad.`
+        )
+      );
+      mountHostButton(
+        actions,
+        "V\xE9gleges t\xF6rl\xE9s",
+        run(async () => {
+          const nextState = await ctx.call("delete-deck", { id: deck.id });
+          if (ds.aborted) return;
+          publish(nextState);
+          close();
+        }),
+        ds,
+        { variant: "destructive", icon: ICON_TRASH }
+      );
+    });
+  }
+  function openDeleteNoteDialog(note, signal) {
+    openFormDialog("K\xE1rtya t\xF6rl\xE9se?", signal, ({ root, actions, signal: ds, run, close }) => {
+      root.append(
+        el3(
+          "p",
+          "io-muted",
+          `Biztosan t\xF6rl\xF6d a(z) \u201E${note.title}\u201D k\xE1rty\xE1t \xE9s a hozz\xE1tartoz\xF3 k\xE9pf\xE1jlt? Az ism\xE9tl\xE9si statisztika megmarad.`
+        )
+      );
+      mountHostButton(
+        actions,
+        "T\xF6rl\xE9s",
+        run(async () => {
+          const nextState = await ctx.call("delete-note", { id: note.id });
+          if (ds.aborted) return;
+          publish(nextState);
+          close();
+        }),
+        ds,
+        { variant: "destructive", icon: ICON_TRASH }
+      );
+    });
+  }
+  function mountStudio(container, hostSignal) {
+    const view = lifetime3(hostSignal, ctx.signal);
+    const signal = view.signal;
+    const root = el3("div", "io-root io-studio");
+    const topBar = el3("div", "io-studio-topbar");
+    const titleGroup = el3("div", "io-title-group");
+    titleGroup.append(
+      el3("h1", "io-studio-heading", "K\xE9pkitakar\xE1s"),
+      el3("p", "io-muted", "SVG maszkszerkeszt\u0151 & FSRS-6 ism\xE9tl\xE9s")
+    );
+    const primaryActions = el3("div", "io-actions");
+    const errorEl = el3("p", "io-error");
+    errorEl.setAttribute("role", "alert");
+    let selectedDeckId = null;
+    let searchQuery = "";
+    let activeSurface = null;
+    let deckRenderScope = null;
+    let galleryRenderScope = null;
+    const pinnedThumbnails = [];
+    let renderGeneration = 0;
+    function releaseThumbnails() {
+      for (const item of pinnedThumbnails.splice(0)) {
+        item.release();
+      }
+    }
+    const openNewNote = () => {
+      const state = snapshot;
+      if (!state) return;
+      if (state.decks.length === 0) {
+        openDeckDialog(null, signal, (newDeckId) => {
+          selectedDeckId = newDeckId;
+          if (!signal.aborted && snapshot) {
+            activeSurface?.dispose();
+            activeSurface = openEditorSurface({
+              ctx,
+              parentSignal: signal,
+              imageCache,
+              decks: snapshot.decks,
+              defaultDeckId: newDeckId,
+              onSaved: (nextState) => publish(nextState)
+            });
+          }
+        });
+        return;
+      }
+      activeSurface?.dispose();
+      activeSurface = openEditorSurface({
+        ctx,
+        parentSignal: signal,
+        imageCache,
+        decks: state.decks,
+        defaultDeckId: selectedDeckId ?? state.decks[0]?.id,
+        onSaved: (nextState) => publish(nextState)
+      });
+    };
+    const openEditNote = (note) => {
+      if (!snapshot) return;
+      activeSurface?.dispose();
+      activeSurface = openEditorSurface({
+        ctx,
+        parentSignal: signal,
+        imageCache,
+        decks: snapshot.decks,
+        existingNote: note,
+        onSaved: (nextState) => publish(nextState)
+      });
+    };
+    const startReview = (mode, noteId) => {
+      activeSurface?.dispose();
+      activeSurface = openReviewSurface({
+        ctx,
+        parentSignal: signal,
+        imageCache,
+        mode,
+        deckId: noteId ? void 0 : selectedDeckId ?? void 0,
+        noteId,
+        onStateChanged: (nextState) => publish(nextState)
+      });
+    };
+    const btnNewNote = mountHostButton(primaryActions, "\xDAj k\xE1rtya", openNewNote, signal, {
+      variant: "default",
+      icon: ICON_PLUS
+    });
+    const btnReview = mountHostButton(primaryActions, "Ism\xE9tl\xE9s", () => startReview("fsrs"), signal, {
+      variant: "secondary",
+      icon: ICON_PLAY,
+      disabled: true
+    });
+    const btnPractice = mountHostButton(primaryActions, "Gyakorl\xE1s", () => startReview("practice"), signal, {
+      variant: "outline",
+      icon: ICON_PRACTICE,
+      disabled: true
+    });
+    mountHostButton(primaryActions, "Be\xE1ll\xEDt\xE1sok", () => ctx.app.openSettings(), signal, {
+      variant: "ghost",
+      icon: ICON_SETTINGS,
+      iconOnly: true,
+      title: "FSRS-6 be\xE1ll\xEDt\xE1sok"
+    });
+    topBar.append(titleGroup, primaryActions);
+    const statsStrip = el3("section", "io-stats-strip");
+    statsStrip.setAttribute("aria-label", "Statisztika");
+    const contentGrid = el3("div", "io-studio-grid");
+    const deckRail = el3("aside", "io-deck-rail");
+    const deckRailHeader = el3("div", "io-rail-header");
+    deckRailHeader.append(el3("h2", "io-section-title", "Paklik"));
+    mountHostButton(deckRailHeader, "\xDAj pakli", () => openDeckDialog(null, signal), signal, {
+      variant: "ghost",
+      icon: ICON_PLUS,
+      size: "xs"
+    });
+    const deckList = el3("div", "io-deck-list");
+    deckRail.append(deckRailHeader, deckList);
+    const galleryPanel = el3("section", "io-gallery-panel");
+    const galleryBar = el3("div", "io-gallery-bar");
+    const searchInput = el3("input", "io-input io-search-input");
+    searchInput.type = "search";
+    searchInput.placeholder = "Keres\xE9s k\xE1rty\xE1k k\xF6z\xF6tt\u2026";
+    searchInput.setAttribute("aria-label", "Keres\xE9s k\xE1rty\xE1k k\xF6z\xF6tt");
+    searchInput.addEventListener(
+      "input",
+      () => {
+        searchQuery = searchInput.value.trim().toLowerCase();
+        if (snapshot) renderGallery(snapshot);
+      },
+      { signal }
+    );
+    galleryBar.append(searchInput);
+    const galleryGrid = el3("div", "io-gallery-grid");
+    galleryPanel.append(galleryBar, galleryGrid);
+    contentGrid.append(deckRail, galleryPanel);
+    root.append(topBar, errorEl, statsStrip, contentGrid);
+    container.append(root);
+    function renderStats(state) {
+      const { stats } = state;
+      statsStrip.replaceChildren();
+      const cardsData = [
+        ["Esed\xE9kes ma", String(stats.totalDue)],
+        ["Ma \xE1tn\xE9zve", String(stats.reviewedToday)],
+        ["\xD6sszes k\xE1rtya", String(stats.totalCards)],
+        ["Sorozat", `${stats.streakDays} nap`]
+      ];
+      const metricRow = el3("div", "io-metrics-row");
+      for (const [label, value] of cardsData) {
+        const box = el3("div", "io-metric-card");
+        box.append(el3("span", "io-metric-value", value), el3("span", "io-muted", label));
+        metricRow.append(box);
+      }
+      const total = Math.max(1, stats.totalCards);
+      const bar = el3("div", "io-state-bar");
+      const segments = [
+        ["new", stats.stateCounts.new, "\xDAj"],
+        ["learning", stats.stateCounts.learning, "Tanul\xE1s"],
+        ["review", stats.stateCounts.review, "Ism\xE9tl\xE9s"],
+        ["relearning", stats.stateCounts.relearning, "\xDAjratanul\xE1s"]
+      ];
+      const legend = el3("ul", "io-state-legend");
+      for (const [key, count, label] of segments) {
+        if (count > 0) {
+          const seg = el3("span", "io-state-seg");
+          seg.setAttribute("data-state", key);
+          seg.style.width = `${count / total * 100}%`;
+          bar.append(seg);
+        }
+        const li = el3("li", void 0, `${label}: ${count}`);
+        li.setAttribute("data-state", key);
+        legend.append(li);
+      }
+      statsStrip.append(metricRow, bar, legend);
+    }
+    function renderDecks(state) {
+      if (selectedDeckId && !state.decks.some((d) => d.id === selectedDeckId)) {
+        selectedDeckId = null;
+      }
+      deckRenderScope?.abort();
+      deckRenderScope = lifetime3(signal);
+      const deckSignal = deckRenderScope.signal;
+      deckList.replaceChildren();
+      const allRow = el3("button", `io-deck-item${selectedDeckId === null ? " is-active" : ""}`);
+      allRow.type = "button";
+      allRow.append(
+        el3("span", "io-deck-name", "\xD6sszes pakli"),
+        el3("span", "io-deck-pill", `${state.stats.totalDue} esed\xE9kes`)
+      );
+      allRow.addEventListener(
+        "click",
+        () => {
+          selectedDeckId = null;
+          renderStudio(state);
+        },
+        { signal: deckSignal }
+      );
+      deckList.append(allRow);
+      for (const deck of state.decks) {
+        const ds = state.stats.byDeck[deck.id];
+        const row = el3("div", `io-deck-row${selectedDeckId === deck.id ? " is-active" : ""}`);
+        const selectBtn = el3("button", "io-deck-item");
+        selectBtn.type = "button";
+        selectBtn.append(
+          el3("span", "io-deck-name", deck.name),
+          el3("span", "io-deck-pill", `${ds?.dueCount ?? 0} / ${ds?.totalCards ?? 0}`)
+        );
+        selectBtn.addEventListener(
+          "click",
+          () => {
+            selectedDeckId = deck.id;
+            renderStudio(state);
+          },
+          { signal: deckSignal }
+        );
+        const editBtn = el3("button", "io-icon-btn", "\u2699");
+        editBtn.type = "button";
+        editBtn.title = `Pakli szerkeszt\xE9se: ${deck.name}`;
+        editBtn.setAttribute("aria-label", `Pakli szerkeszt\xE9se: ${deck.name}`);
+        editBtn.addEventListener("click", () => openDeckDialog(deck, signal), { signal: deckSignal });
+        row.append(selectBtn, editBtn);
+        deckList.append(row);
+      }
+      const activeDue = selectedDeckId ? state.stats.byDeck[selectedDeckId]?.dueCount ?? 0 : state.stats.totalDue;
+      const activeTotal = selectedDeckId ? state.stats.byDeck[selectedDeckId]?.totalCards ?? 0 : state.stats.totalCards;
+      btnReview.update({
+        label: activeDue > 0 ? `Ism\xE9tl\xE9s (${activeDue})` : "Ism\xE9tl\xE9s",
+        disabled: activeDue === 0
+      });
+      btnPractice.update({
+        disabled: activeTotal === 0
+      });
+      btnNewNote.update({ disabled: false });
+    }
+    function renderGallery(state) {
+      const gen = ++renderGeneration;
+      galleryRenderScope?.abort();
+      galleryRenderScope = lifetime3(signal);
+      const gallerySignal = galleryRenderScope.signal;
+      releaseThumbnails();
+      galleryGrid.replaceChildren();
+      const filtered = state.notes.filter((note) => {
+        if (selectedDeckId && note.deckId !== selectedDeckId) return false;
+        if (searchQuery && !note.title.toLowerCase().includes(searchQuery)) return false;
+        return true;
+      });
+      if (filtered.length === 0) {
+        const empty = el3("div", "io-gallery-empty");
+        empty.append(
+          el3("p", "io-empty-title", state.notes.length === 0 ? "M\xE9g nincs egyetlen k\xE9pkitakar\xE1s k\xE1rty\xE1d sem." : "Nincs tal\xE1lat a sz\u0171r\xE9sre."),
+          el3("p", "io-muted", "Kattints az \u201E\xDAj k\xE1rtya\u201D gombra, \xE9s t\xF6lts fel vagy illessz be (Ctrl+V) egy k\xE9pet!")
+        );
+        galleryGrid.append(empty);
+        return;
+      }
+      const deckNameById = new Map(state.decks.map((d) => [d.id, d.name]));
+      const cardsByNote = /* @__PURE__ */ new Map();
+      for (const c of state.cards) {
+        cardsByNote.set(c.noteId, (cardsByNote.get(c.noteId) ?? 0) + 1);
+      }
+      for (const note of filtered) {
+        const cardEl = el3("article", "io-note-card");
+        const thumbWrap = el3("div", "io-note-thumb");
+        const img = el3("img", "io-note-thumb-img");
+        img.alt = note.title;
+        img.loading = "lazy";
+        thumbWrap.append(img);
+        void imageCache.acquireImageUrl(note.imageId).then((acquired) => {
+          if (signal.aborted || gen !== renderGeneration) {
+            acquired.release();
+            return;
+          }
+          pinnedThumbnails.push(acquired);
+          img.src = acquired.url;
+        }).catch(() => {
+          if (!signal.aborted && gen === renderGeneration) {
+            thumbWrap.replaceChildren(el3("span", "io-muted", "K\xE9p nem el\xE9rhet\u0151"));
+          }
+        });
+        const body = el3("div", "io-note-body");
+        const titleEl = el3("h3", "io-note-title", note.title);
+        const cardCount = cardsByNote.get(note.id) ?? 0;
+        const modeText = note.mode === "hide-all-guess-one" ? "Mindet takar" : "Egyet takar";
+        const deckLabel = deckNameById.get(note.deckId) ?? "";
+        const meta = el3("p", "io-muted", `${deckLabel ? deckLabel + " \xB7 " : ""}${cardCount} k\xE1rtya \xB7 ${modeText}`);
+        const actions = el3("div", "io-note-actions");
+        const btnEdit = el3("button", "io-btn io-btn-sm", "Szerkeszt\xE9s");
+        btnEdit.type = "button";
+        btnEdit.addEventListener("click", () => openEditNote(note), { signal: gallerySignal });
+        const btnPr = el3("button", "io-btn io-btn-sm", "Gyakorl\xE1s");
+        btnPr.type = "button";
+        btnPr.addEventListener("click", () => startReview("practice", note.id), { signal: gallerySignal });
+        const btnDel = el3("button", "io-btn io-btn-sm io-btn-danger", "T\xF6rl\xE9s");
+        btnDel.type = "button";
+        btnDel.addEventListener("click", () => openDeleteNoteDialog(note, signal), { signal: gallerySignal });
+        actions.append(btnEdit, btnPr, btnDel);
+        body.append(titleEl, meta, actions);
+        cardEl.append(thumbWrap, body);
+        galleryGrid.append(cardEl);
+      }
+    }
+    function renderStudio(state) {
+      errorEl.textContent = "";
+      renderStats(state);
+      renderDecks(state);
+      renderGallery(state);
+    }
+    observe((state, err) => {
+      if (signal.aborted) return;
+      if (err) {
+        errorEl.textContent = err;
+        return;
+      }
+      if (state) renderStudio(state);
+    }, signal);
+    return () => {
+      deckRenderScope?.abort();
+      galleryRenderScope?.abort();
+      view.abort();
+      activeSurface?.dispose();
+      releaseThumbnails();
+      root.remove();
+    };
+  }
+  function mountSettings(container, hostSignal) {
+    const scope = lifetime3(hostSignal, ctx.signal);
+    const signal = scope.signal;
+    const root = el3("div", "io-root io-settings");
+    const fields = el3("div", "io-settings-fields");
+    const errorEl = el3("p", "io-error");
+    errorEl.setAttribute("role", "alert");
+    root.append(fields, errorEl);
+    container.append(root);
+    let rowsHandle = null;
+    const showErr = (cause) => {
+      if (!signal.aborted) errorEl.textContent = errorMessage(cause);
+    };
+    const savePatch = async (patch) => {
+      try {
+        errorEl.textContent = "";
+        const next = await ctx.call("save-settings", patch);
+        if (signal.aborted) return;
+        publish(next);
+        rowsHandle?.update({ rows: buildRows(next.settings) });
+      } catch (cause) {
+        showErr(cause);
+        throw cause;
+      }
+    };
+    const buildRows = (settings) => [
+      {
+        key: "retention",
+        label: "C\xE9lzott meg\u0151rz\xE9s (%)",
+        description: "FSRS-6 meg\u0151rz\xE9si c\xE9l (70\u201399%).",
+        type: "number",
+        min: 70,
+        max: 99,
+        step: 1,
+        value: Math.round(settings.retention * 100),
+        onChange: async (val) => savePatch({ retention: Number(val) / 100 })
+      },
+      {
+        key: "learningSteps",
+        label: "Tanul\xE1si l\xE9p\xE9sek (perc)",
+        description: "Szigor\xFAan n\xF6vekv\u0151 eg\xE9sz percek, pl. 1m 10m.",
+        type: "text",
+        value: settings.learningSteps.map((m) => `${m}m`).join(" "),
+        onChange: async (val) => savePatch({ learningSteps: parseStepsInput(String(val)) })
+      },
+      {
+        key: "relearningSteps",
+        label: "\xDAjratanul\xE1si l\xE9p\xE9sek (perc)",
+        description: "Elfelejtett k\xE1rty\xE1k \xFAjratanul\xE1si l\xE9p\xE9sei, pl. 10m.",
+        type: "text",
+        value: settings.relearningSteps.map((m) => `${m}m`).join(" "),
+        onChange: async (val) => savePatch({ relearningSteps: parseStepsInput(String(val)) })
+      },
+      {
+        key: "dayStart",
+        label: "Tanul\xE1si nap kezdete (\xF3ra)",
+        description: "0\u201323 \xF3ra k\xF6z\xF6tt (alap\xE9rtelmezett: 4).",
+        type: "number",
+        min: 0,
+        max: 23,
+        step: 1,
+        value: settings.dayStart,
+        onChange: async (val) => savePatch({ dayStart: Math.trunc(Number(val)) })
+      },
+      {
+        key: "defaultNewLimit",
+        label: "Alap\xE9rtelmezett napi \xFAj k\xE1rtya limit",
+        description: "\xDAj paklik alap\xE9rtelmezett napi \xFAj k\xE1rtya korl\xE1tja.",
+        type: "number",
+        min: 0,
+        max: 1e4,
+        step: 1,
+        value: settings.defaultNewLimit,
+        onChange: async (val) => savePatch({ defaultNewLimit: Math.trunc(Number(val)) })
+      }
+    ];
+    observe((state, err) => {
+      if (signal.aborted) return;
+      if (err) {
+        errorEl.textContent = err;
+        return;
+      }
+      if (!state) return;
+      if (!rowsHandle) {
+        rowsHandle = widget(
+          ctx.ui.mountSettingsRows(fields, { rows: buildRows(state.settings) }, { signal }),
+          signal
+        );
+      } else {
+        rowsHandle.update({ rows: buildRows(state.settings) });
+      }
+    }, signal);
+    return () => {
+      scope.abort();
+      root.remove();
+    };
+  }
+  registrations.push(ctx.registerView({ id: "studio", name: "K\xE9pkitakar\xE1s", mount: mountStudio }));
+  registrations.push(
+    ctx.registerAction({
+      id: "open",
+      name: "K\xE9pkitakar\xE1s",
+      icon: ICON_OCCLUSION,
+      run: () => ctx.app.openView("studio")
+    })
+  );
+  registrations.push(ctx.placeAction({ id: "open-sidebar", actionId: "open", location: "sidebar" }));
+  registrations.push(ctx.registerSettings(mountSettings));
+  registrations.push(
+    ctx.onNotification((event) => {
+      if ((!event.pluginId || event.pluginId === ctx.manifest.id) && event.topic === "changed") {
+        void refresh();
+      }
+    })
+  );
+  registrations.push(
+    ctx.onResync(() => {
+      void refresh();
+    })
+  );
+  const dispose = () => {
+    for (const unregister of registrations.splice(0).reverse()) unregister();
+    observers.clear();
+    imageCache.disposeAll();
+  };
+  ctx.cleanup(dispose);
+  return dispose;
+}
+export {
+  activate
+};
