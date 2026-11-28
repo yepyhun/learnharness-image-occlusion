@@ -8,7 +8,15 @@ import { openEditorSurface } from "./editor.ts";
 import { ICON_OCCLUSION, ICON_PLAY, ICON_PLUS, ICON_PRACTICE, ICON_SETTINGS, ICON_TRASH } from "./icons.ts";
 import { ImageUrlCache, type AcquiredImageUrl } from "./image-client.ts";
 import { openReviewSurface } from "./review.ts";
-import type { FsrsSettings, OcclusionDeck, OcclusionNote, StateSnapshot } from "./types.ts";
+import { createProposalToolRenderer, type StudioIntent } from "./tool-card.ts";
+import type {
+  GetProposalResult,
+  ListVisionModelsResult,
+  OcclusionDeck,
+  OcclusionNote,
+  SaveSettingsInput,
+  StateSnapshot,
+} from "./types.ts";
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -82,6 +90,20 @@ export function activate(ctx: PluginFrontendContext): () => void {
 
   const observers = new Set<(state: StateSnapshot | null, err?: string) => void>();
   const registrations: Array<() => void> = [];
+  let pendingStudioIntent: StudioIntent | null = null;
+  let studioIntentConsumer: ((intent: StudioIntent, state: StateSnapshot) => void) | null = null;
+
+  const openStudioWithIntent = (intent: StudioIntent) => {
+    if (ctx.signal.aborted) return;
+    pendingStudioIntent = intent;
+    if (studioIntentConsumer && snapshot) {
+      const nextIntent = pendingStudioIntent;
+      pendingStudioIntent = null;
+      studioIntentConsumer(nextIntent, snapshot);
+      return;
+    }
+    ctx.app.openView("studio");
+  };
 
   const publish = (next: StateSnapshot | null) => {
     if (!next || ctx.signal.aborted) return;
@@ -382,6 +404,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
               imageCache,
               decks: snapshot.decks,
               defaultDeckId: newDeckId,
+              aiSettings: snapshot.aiSettings,
               onSaved: (nextState) => publish(nextState),
             });
           }
@@ -395,6 +418,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
         imageCache,
         decks: state.decks,
         defaultDeckId: selectedDeckId ?? state.decks[0]?.id,
+        aiSettings: state.aiSettings,
         onSaved: (nextState) => publish(nextState),
       });
     };
@@ -408,8 +432,37 @@ export function activate(ctx: PluginFrontendContext): () => void {
         imageCache,
         decks: snapshot.decks,
         existingNote: note,
+        aiSettings: snapshot.aiSettings,
         onSaved: (nextState) => publish(nextState),
       });
+    };
+
+    const openEditProposal = async (proposalId: string, state: StateSnapshot) => {
+      try {
+        const res = await ctx.call<GetProposalResult>("get-proposal", { proposalId });
+        if (signal.aborted) return;
+        const latestState = snapshot ?? state;
+        if (res.proposal.status === "saved" && res.proposal.savedNoteId) {
+          const existing = latestState.notes.find((n) => n.id === res.proposal.savedNoteId);
+          if (existing) {
+            openEditNote(existing);
+            return;
+          }
+        }
+        activeSurface?.dispose();
+        activeSurface = openEditorSurface({
+          ctx,
+          parentSignal: signal,
+          imageCache,
+          decks: res.decks,
+          defaultDeckId: res.defaultDeckId ?? undefined,
+          initialProposal: res.proposal,
+          aiSettings: latestState.aiSettings,
+          onSaved: (nextState) => publish(nextState),
+        });
+      } catch (cause) {
+        if (!signal.aborted) errorEl.textContent = errorMessage(cause);
+      }
     };
 
     const startReview = (mode: "fsrs" | "practice", noteId?: string) => {
@@ -424,6 +477,20 @@ export function activate(ctx: PluginFrontendContext): () => void {
         onStateChanged: (nextState) => publish(nextState),
       });
     };
+
+    const consumeIntent = (intent: StudioIntent, state: StateSnapshot) => {
+      if (signal.aborted) return;
+      if (intent.kind === "edit-proposal") {
+        void openEditProposal(intent.proposalId, state);
+      } else if (intent.kind === "edit-note") {
+        const note = state.notes.find((n) => n.id === intent.noteId);
+        if (note) openEditNote(note);
+        else errorEl.textContent = "A kért kártya nem található.";
+      } else if (intent.kind === "review-note") {
+        startReview(intent.mode, intent.noteId);
+      }
+    };
+    studioIntentConsumer = consumeIntent;
 
     const btnNewNote = mountHostButton(primaryActions, "Új kártya", openNewNote, signal, {
       variant: "default",
@@ -694,10 +761,20 @@ export function activate(ctx: PluginFrontendContext): () => void {
         errorEl.textContent = err;
         return;
       }
-      if (state) renderStudio(state);
+      if (state) {
+        renderStudio(state);
+        if (pendingStudioIntent) {
+          const nextIntent = pendingStudioIntent;
+          pendingStudioIntent = null;
+          consumeIntent(nextIntent, state);
+        }
+      }
     }, signal);
 
     return () => {
+      if (studioIntentConsumer === consumeIntent) {
+        studioIntentConsumer = null;
+      }
       deckRenderScope?.abort();
       galleryRenderScope?.abort();
       view.abort();
@@ -719,75 +796,162 @@ export function activate(ctx: PluginFrontendContext): () => void {
     container.append(root);
 
     let rowsHandle: PluginWidgetHandle<{ rows: PluginSettingsRow[] }> | null = null;
+    let visionInfo: ListVisionModelsResult | null = null;
+    let latestState: StateSnapshot | null = null;
 
     const showErr = (cause: unknown) => {
       if (!signal.aborted) errorEl.textContent = errorMessage(cause);
     };
 
-    const savePatch = async (patch: Partial<FsrsSettings>) => {
+    const syncRows = (state: StateSnapshot) => {
+      if (signal.aborted) return;
+      const rows = buildRows(state);
+      if (!rowsHandle) {
+        rowsHandle = widget(
+          ctx.ui.mountSettingsRows(fields, { rows }, { signal }),
+          signal,
+        );
+      } else {
+        rowsHandle.update({ rows });
+      }
+    };
+
+    const savePatch = async (patch: SaveSettingsInput) => {
       try {
         errorEl.textContent = "";
         const next = await ctx.call<StateSnapshot>("save-settings", patch);
         if (signal.aborted) return;
+        latestState = next;
         publish(next);
-        rowsHandle?.update({ rows: buildRows(next.settings) });
+        syncRows(next);
       } catch (cause) {
         showErr(cause);
         throw cause;
       }
     };
 
-    const buildRows = (settings: FsrsSettings): PluginSettingsRow[] => [
-      {
-        key: "retention",
-        label: "Célzott megőrzés (%)",
-        description: "FSRS-6 megőrzési cél (70–99%).",
-        type: "number",
-        min: 70,
-        max: 99,
-        step: 1,
-        value: Math.round(settings.retention * 100),
-        onChange: async (val) => savePatch({ retention: Number(val) / 100 }),
-      },
-      {
-        key: "learningSteps",
-        label: "Tanulási lépések (perc)",
-        description: "Szigorúan növekvő egész percek, pl. 1m 10m.",
-        type: "text",
-        value: settings.learningSteps.map((m) => `${m}m`).join(" "),
-        onChange: async (val) => savePatch({ learningSteps: parseStepsInput(String(val)) }),
-      },
-      {
-        key: "relearningSteps",
-        label: "Újratanulási lépések (perc)",
-        description: "Elfelejtett kártyák újratanulási lépései, pl. 10m.",
-        type: "text",
-        value: settings.relearningSteps.map((m) => `${m}m`).join(" "),
-        onChange: async (val) => savePatch({ relearningSteps: parseStepsInput(String(val)) }),
-      },
-      {
-        key: "dayStart",
-        label: "Tanulási nap kezdete (óra)",
-        description: "0–23 óra között (alapértelmezett: 4).",
-        type: "number",
-        min: 0,
-        max: 23,
-        step: 1,
-        value: settings.dayStart,
-        onChange: async (val) => savePatch({ dayStart: Math.trunc(Number(val)) }),
-      },
-      {
-        key: "defaultNewLimit",
-        label: "Alapértelmezett napi új kártya limit",
-        description: "Új paklik alapértelmezett napi új kártya korlátja.",
-        type: "number",
-        min: 0,
-        max: 10000,
-        step: 1,
-        value: settings.defaultNewLimit,
-        onChange: async (val) => savePatch({ defaultNewLimit: Math.trunc(Number(val)) }),
-      },
-    ];
+    const buildVisionOptions = (state: StateSnapshot): Array<{ value: string; label: string }> => {
+      const def = visionInfo?.activeDefault;
+      const autoLabel = def
+        ? `Automatikus — ${def.source === "vision-slot" ? "Vision slot" : "Alapértelmezett"} (${def.label})`
+        : "Automatikus — Vision slot";
+      const opts: Array<{ value: string; label: string }> = [{ value: "", label: autoLabel }];
+      const seen = new Set<string>([""]);
+      for (const m of visionInfo?.models ?? []) {
+        const key = `${m.provider}::${m.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        opts.push({ value: key, label: `${m.name} (${m.provider})` });
+      }
+      const saved = state.aiSettings.visionModel;
+      if (saved) {
+        const savedKey = `${saved.provider}::${saved.id}`;
+        if (!seen.has(savedKey)) {
+          opts.push({
+            value: savedKey,
+            label: `Mentett (nem elérhető): ${saved.provider}/${saved.id}`,
+          });
+        }
+      }
+      return opts;
+    };
+
+    const buildRows = (state: StateSnapshot): PluginSettingsRow[] => {
+      const { settings, aiSettings } = state;
+      const visionVal = aiSettings.visionModel
+        ? `${aiSettings.visionModel.provider}::${aiSettings.visionModel.id}`
+        : "";
+      return [
+        {
+          key: "visionModel",
+          label: "AI Vision modell (automatikus kitakarás)",
+          description:
+            "Melyik képértő AI modell ismerje fel a feliratokat. Automatikus módban a LearnHarness Vision slotját használja.",
+          type: "dropdown",
+          options: buildVisionOptions(state),
+          value: visionVal,
+          onChange: async (val) => {
+            const raw = String(val);
+            if (!raw) {
+              await savePatch({ aiSettings: { visionModel: null } });
+              return;
+            }
+            const sepIdx = raw.indexOf("::");
+            if (sepIdx <= 0) return;
+            const provider = raw.slice(0, sepIdx);
+            const id = raw.slice(sepIdx + 2);
+            await savePatch({ aiSettings: { visionModel: { provider, id } } });
+          },
+        },
+        {
+          key: "autoDetectOnPaste",
+          label: "Automatikus AI felismerés kép beillesztésekor",
+          description:
+            "Új üres kártya készítésekor kép beillesztése vagy feltöltése után azonnal elindítja az AI maszkfelismerést.",
+          type: "toggle",
+          value: aiSettings.autoDetectOnPaste,
+          onChange: async (val) => savePatch({ aiSettings: { autoDetectOnPaste: Boolean(val) } }),
+        },
+        {
+          key: "retention",
+          label: "Célzott megőrzés (%)",
+          description: "FSRS-6 megőrzési cél (70–99%).",
+          type: "number",
+          min: 70,
+          max: 99,
+          step: 1,
+          value: Math.round(settings.retention * 100),
+          onChange: async (val) => savePatch({ retention: Number(val) / 100 }),
+        },
+        {
+          key: "learningSteps",
+          label: "Tanulási lépések (perc)",
+          description: "Szigorúan növekvő egész percek, pl. 1m 10m.",
+          type: "text",
+          value: settings.learningSteps.map((m) => `${m}m`).join(" "),
+          onChange: async (val) => savePatch({ learningSteps: parseStepsInput(String(val)) }),
+        },
+        {
+          key: "relearningSteps",
+          label: "Újratanulási lépések (perc)",
+          description: "Elfelejtett kártyák újratanulási lépései, pl. 10m.",
+          type: "text",
+          value: settings.relearningSteps.map((m) => `${m}m`).join(" "),
+          onChange: async (val) => savePatch({ relearningSteps: parseStepsInput(String(val)) }),
+        },
+        {
+          key: "dayStart",
+          label: "Tanulási nap kezdete (óra)",
+          description: "0–23 óra között (alapértelmezett: 4).",
+          type: "number",
+          min: 0,
+          max: 23,
+          step: 1,
+          value: settings.dayStart,
+          onChange: async (val) => savePatch({ dayStart: Math.trunc(Number(val)) }),
+        },
+        {
+          key: "defaultNewLimit",
+          label: "Alapértelmezett napi új kártya limit",
+          description: "Új paklik alapértelmezett napi új kártya korlátja.",
+          type: "number",
+          min: 0,
+          max: 10000,
+          step: 1,
+          value: settings.defaultNewLimit,
+          onChange: async (val) => savePatch({ defaultNewLimit: Math.trunc(Number(val)) }),
+        },
+      ];
+    };
+
+    void ctx
+      .call<ListVisionModelsResult>("list-vision-models")
+      .then((res) => {
+        if (signal.aborted) return;
+        visionInfo = res;
+        if (latestState) syncRows(latestState);
+      })
+      .catch(() => undefined);
 
     observe((state, err) => {
       if (signal.aborted) return;
@@ -796,14 +960,8 @@ export function activate(ctx: PluginFrontendContext): () => void {
         return;
       }
       if (!state) return;
-      if (!rowsHandle) {
-        rowsHandle = widget(
-          ctx.ui.mountSettingsRows(fields, { rows: buildRows(state.settings) }, { signal }),
-          signal,
-        );
-      } else {
-        rowsHandle.update({ rows: buildRows(state.settings) });
-      }
+      latestState = state;
+      syncRows(state);
     }, signal);
 
     return () => {
@@ -823,6 +981,16 @@ export function activate(ctx: PluginFrontendContext): () => void {
   );
   registrations.push(ctx.placeAction({ id: "open-sidebar", actionId: "open", location: "sidebar" }));
   registrations.push(ctx.registerSettings(mountSettings));
+  registrations.push(
+    ctx.registerToolRenderer(
+      createProposalToolRenderer({
+        ctx,
+        imageCache,
+        openStudioWithIntent,
+        onStateUpdated: publish,
+      }),
+    ),
+  );
   registrations.push(
     ctx.onNotification((event) => {
       if ((!event.pluginId || event.pluginId === ctx.manifest.id) && event.topic === "changed") {

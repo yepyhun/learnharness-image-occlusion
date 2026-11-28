@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { deleteImageFile, withRetrySync } from "./image-store.ts";
-import type { FsrsSettings, StoreState } from "./types.ts";
+import type { AiSettings, FsrsSettings, OcclusionProposal, StoreState } from "./types.ts";
 
 export const DEFAULT_SETTINGS: FsrsSettings = Object.freeze({
   retention: 0.9,
@@ -11,6 +11,14 @@ export const DEFAULT_SETTINGS: FsrsSettings = Object.freeze({
   dayStart: 4,
   defaultNewLimit: 20,
 });
+
+export const DEFAULT_AI_SETTINGS: AiSettings = Object.freeze({
+  visionModel: null,
+  autoDetectOnPaste: true,
+});
+
+export const MAX_PROPOSALS = 50;
+export const PENDING_PROPOSAL_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 const MAX_RECENT_RATE_REQUESTS = 500;
 
@@ -32,13 +40,116 @@ export function createEmptyStore(): StoreState {
       dayStart: DEFAULT_SETTINGS.dayStart,
       defaultNewLimit: DEFAULT_SETTINGS.defaultNewLimit,
     },
+    aiSettings: {
+      visionModel: null,
+      autoDetectOnPaste: DEFAULT_AI_SETTINGS.autoDetectOnPaste,
+    },
     decks: [],
     notes: [],
     cards: [],
     logs: [],
+    proposals: [],
     pendingImageRemovals: [],
     recentRateRequests: [],
   };
+}
+
+export function isImageReferenced(
+  state: Pick<StoreState, "notes" | "proposals">,
+  imageId: string,
+): boolean {
+  return (
+    state.notes.some((n) => n.imageId === imageId) ||
+    state.proposals.some((p) => p.imageId === imageId)
+  );
+}
+
+function queueImageRemovalIfUnreferenced(draft: StoreState, imageId: string, imageExt: OcclusionProposal["imageExt"]): void {
+  if (isImageReferenced(draft, imageId)) return;
+  const exists = draft.pendingImageRemovals.some(
+    (item) => item.imageId === imageId && item.imageExt === imageExt,
+  );
+  if (!exists) {
+    draft.pendingImageRemovals.push({ imageId, imageExt });
+  }
+}
+
+function compareProposalsOldestFirst(a: OcclusionProposal, b: OcclusionProposal): number {
+  if (a.updatedAt !== b.updatedAt) return a.updatedAt - b.updatedAt;
+  if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+export function pruneProposals(draft: StoreState, now: number): void {
+  if (draft.proposals.length <= MAX_PROPOSALS) return;
+
+  const evictionTiers: Array<(p: OcclusionProposal) => boolean> = [
+    (p) => p.status === "dismissed",
+    (p) => p.status === "pending" && now - p.updatedAt > PENDING_PROPOSAL_TTL_MS,
+    (p) => p.status === "saved",
+    (p) => p.status === "pending",
+  ];
+
+  const removedList: OcclusionProposal[] = [];
+
+  for (const matchesTier of evictionTiers) {
+    if (draft.proposals.length <= MAX_PROPOSALS) break;
+    const candidates = draft.proposals.filter(matchesTier).sort(compareProposalsOldestFirst);
+    const excess = draft.proposals.length - MAX_PROPOSALS;
+    const toEvict = new Set(candidates.slice(0, excess).map((p) => p.id));
+    if (toEvict.size === 0) continue;
+
+    const kept: OcclusionProposal[] = [];
+    for (const proposal of draft.proposals) {
+      if (toEvict.has(proposal.id)) {
+        removedList.push(proposal);
+      } else {
+        kept.push(proposal);
+      }
+    }
+    draft.proposals = kept;
+  }
+
+  for (const removed of removedList) {
+    queueImageRemovalIfUnreferenced(draft, removed.imageId, removed.imageExt);
+  }
+}
+
+function parseAiSettings(raw: unknown): AiSettings {
+  if (raw === undefined) {
+    return {
+      visionModel: null,
+      autoDetectOnPaste: DEFAULT_AI_SETTINGS.autoDetectOnPaste,
+    };
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("Invalid store aiSettings");
+  }
+  const obj = raw as Record<string, unknown>;
+  let visionModel: AiSettings["visionModel"] = null;
+  if (obj.visionModel !== null && obj.visionModel !== undefined) {
+    if (typeof obj.visionModel !== "object" || Array.isArray(obj.visionModel)) {
+      throw new Error("Invalid store aiSettings.visionModel");
+    }
+    const vm = obj.visionModel as Record<string, unknown>;
+    if (
+      typeof vm.provider !== "string" ||
+      !vm.provider.trim() ||
+      typeof vm.id !== "string" ||
+      !vm.id.trim()
+    ) {
+      throw new Error("Invalid store aiSettings.visionModel fields");
+    }
+    visionModel = { provider: vm.provider.trim(), id: vm.id.trim() };
+  }
+  const autoDetectOnPaste =
+    obj.autoDetectOnPaste === undefined
+      ? DEFAULT_AI_SETTINGS.autoDetectOnPaste
+      : obj.autoDetectOnPaste;
+  if (typeof autoDetectOnPaste !== "boolean") {
+    throw new Error("Invalid store aiSettings.autoDetectOnPaste");
+  }
+  return { visionModel, autoDetectOnPaste };
 }
 
 function parseAndValidateStoreJson(raw: string): StoreState {
@@ -74,7 +185,14 @@ function parseAndValidateStoreJson(raw: string): StoreState {
       throw new Error(`Invalid store field: ${key}`);
     }
   }
-  return structuredClone(parsed) as StoreState;
+  const aiSettings = parseAiSettings(obj.aiSettings);
+  if (obj.proposals !== undefined && !Array.isArray(obj.proposals)) {
+    throw new Error("Invalid store field: proposals");
+  }
+  const cloned = structuredClone(obj) as unknown as StoreState;
+  cloned.aiSettings = aiSettings;
+  cloned.proposals = Array.isArray(cloned.proposals) ? cloned.proposals : [];
+  return cloned;
 }
 
 function assertNotSymlink(filePath: string): fs.Stats | undefined {
@@ -237,6 +355,11 @@ export class JsonStore {
 
     const removedKeys = new Set<string>();
     for (const item of pending) {
+      // Re-check reference ownership BEFORE touching disk to prevent premature deletion
+      if (isImageReferenced(this.state, item.imageId)) {
+        removedKeys.add(`${item.imageId}.${item.imageExt}`);
+        continue;
+      }
       const ok = deleteImageFile(this.dataDir, item.imageId, item.imageExt);
       if (ok) {
         removedKeys.add(`${item.imageId}.${item.imageExt}`);

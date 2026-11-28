@@ -17,12 +17,17 @@ import {
   type ImageUrlCache,
   type PreparedImage,
 } from "./image-client.ts";
+import { ICON_SPARKLES } from "./icons.ts";
 import { SvgStage, svgEl } from "./svg-stage.ts";
 import type {
+  AiSettings,
+  DetectMasksInput,
+  DetectMasksResult,
   OcclusionDeck,
   OcclusionMask,
   OcclusionMode,
   OcclusionNote,
+  OcclusionProposal,
   Point,
   PolygonMask,
   RectMask,
@@ -104,18 +109,35 @@ export interface OpenEditorOptions {
   decks: OcclusionDeck[];
   defaultDeckId?: string;
   existingNote?: OcclusionNote | null;
+  initialProposal?: OcclusionProposal | null;
+  aiSettings?: AiSettings;
   onSaved: (state: StateSnapshot, noteId: string) => void;
 }
 
 export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandle<PluginSurfaceProps> {
-  const { ctx, parentSignal, imageCache, decks, defaultDeckId, existingNote, onSaved } = options;
+  const {
+    ctx,
+    parentSignal,
+    imageCache,
+    decks,
+    defaultDeckId,
+    existingNote,
+    initialProposal,
+    aiSettings,
+    onSaved,
+  } = options;
+  const activeProposal = existingNote ? null : initialProposal ?? null;
 
   let handle: PluginWidgetHandle<PluginSurfaceProps> | null = null;
 
   // Synchronous openSurface BEFORE any await!
   handle = ctx.ui.openSurface(
     {
-      title: existingNote ? `Szerkesztés: ${existingNote.title}` : "Új képkitakarás kártya",
+      title: existingNote
+        ? `Szerkesztés: ${existingNote.title}`
+        : activeProposal
+          ? `Javaslat szerkesztése: ${activeProposal.title}`
+          : "Új képkitakarás kártya",
       background: "opaque",
       content: (container, hostSignal) => {
         const scope = lifetime(parentSignal, hostSignal, ctx.signal);
@@ -126,8 +148,12 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
         root.setAttribute("data-plugin-initial-focus", "");
 
         // State
-        let tool: EditorTool = existingNote ? "select" : "rect";
-        let masks: OcclusionMask[] = existingNote ? cloneMasks(existingNote.masks) : [];
+        let tool: EditorTool = existingNote || activeProposal ? "select" : "rect";
+        let masks: OcclusionMask[] = existingNote
+          ? cloneMasks(existingNote.masks)
+          : activeProposal
+            ? cloneMasks(activeProposal.masks)
+            : [];
         let selectedIds = new Set<string>();
         let draftPolygon: Point[] = [];
         let draftRect: { start: Point; current: Point } | null = null;
@@ -138,10 +164,13 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
 
         let uploadedImage: PreparedImage | null = null;
         let acquiredExisting: AcquiredImageUrl | null = null;
-        let imageWidth = existingNote?.imageWidth ?? 0;
-        let imageHeight = existingNote?.imageHeight ?? 0;
-        let hasImage = Boolean(existingNote);
+        let imageWidth = existingNote?.imageWidth ?? activeProposal?.imageWidth ?? 0;
+        let imageHeight = existingNote?.imageHeight ?? activeProposal?.imageHeight ?? 0;
+        let hasImage = Boolean(existingNote || activeProposal);
         let saving = false;
+        let aiBusy = false;
+        let aiGeneration = 0;
+        let activeAiRequestId: string | null = null;
 
         // Drag state for select tool
         type DragOp =
@@ -260,7 +289,7 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
         titleInput.type = "text";
         titleInput.maxLength = 200;
         titleInput.placeholder = "Pl. Naprendszer bolygói";
-        titleInput.value = existingNote?.title ?? "";
+        titleInput.value = existingNote?.title ?? activeProposal?.title ?? "";
         titleField.append(el("span", "io-label", "Kártya címe"), titleInput);
 
         const deckField = el("label", "io-field");
@@ -270,8 +299,22 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
           opt.value = d.id;
           deckSelect.append(opt);
         }
-        deckSelect.value = existingNote?.deckId ?? defaultDeckId ?? decks[0]?.id ?? "";
-        deckField.append(el("span", "io-label", "Pakli"), deckSelect);
+        let newDeckNameInput: HTMLInputElement | null = null;
+        if (decks.length === 0) {
+          const createOpt = el("option", undefined, "+ Új pakli létrehozása");
+          createOpt.value = "__create_new__";
+          deckSelect.append(createOpt);
+          deckSelect.value = "__create_new__";
+          newDeckNameInput = el("input", "io-input");
+          newDeckNameInput.type = "text";
+          newDeckNameInput.maxLength = 120;
+          newDeckNameInput.placeholder = "Új pakli neve";
+          newDeckNameInput.value = activeProposal?.suggestedDeckName ?? "Általános";
+          deckField.append(el("span", "io-label", "Pakli"), deckSelect, newDeckNameInput);
+        } else {
+          deckSelect.value = existingNote?.deckId ?? defaultDeckId ?? decks[0]?.id ?? "";
+          deckField.append(el("span", "io-label", "Pakli"), deckSelect);
+        }
 
         const modeField = el("label", "io-field");
         const modeSelect = el("select", "io-input");
@@ -280,7 +323,7 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
         const optOne = el("option", undefined, "Egyet takar, egyet kérdez");
         optOne.value = "hide-one-guess-one";
         modeSelect.append(optAll, optOne);
-        modeSelect.value = existingNote?.mode ?? "hide-all-guess-one";
+        modeSelect.value = existingNote?.mode ?? activeProposal?.mode ?? "hide-all-guess-one";
         modeField.append(el("span", "io-label", "Kitakarási mód"), modeSelect);
 
         const replaceRow = el("div", "io-field");
@@ -293,6 +336,42 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
           hasImage ? `${imageWidth} × ${imageHeight} px` : "Nincs kép betöltve",
         );
         replaceRow.append(btnReplaceImg, imgInfo);
+
+        // AI Vision auto-occlusion section
+        const aiBox = el("section", "io-inspector-card io-ai-card");
+        const aiHeading = el("h3", "io-inspector-heading", "AI automatikus kitakarás");
+        const aiFocusField = el("label", "io-field");
+        const aiFocusInput = el("input", "io-input");
+        aiFocusInput.type = "text";
+        aiFocusInput.maxLength = 500;
+        aiFocusInput.placeholder = "Opcionális fókusz (pl. csak a fő feliratok)";
+        aiFocusInput.value = activeProposal?.focus ?? "";
+        aiFocusField.append(el("span", "io-label", "Fókusz"), aiFocusInput);
+
+        const aiActions = el("div", "io-ai-actions");
+        const aiBtnSlot = el("span", "io-btn-slot");
+        const btnAiCancel = el("button", "io-btn io-btn-sm io-btn-danger", "Mégse");
+        btnAiCancel.type = "button";
+        btnAiCancel.hidden = true;
+        aiActions.append(aiBtnSlot, btnAiCancel);
+
+        const aiStatusEl = el("p", "io-muted io-ai-status");
+        aiBox.append(aiHeading, aiFocusField, aiActions, aiStatusEl);
+
+        const aiDetectBtnHandle = ctx.ui.mountButton(
+          aiBtnSlot,
+          {
+            label: "AI automatikus kitakarás",
+            icon: ICON_SPARKLES,
+            size: "sm",
+            variant: "secondary",
+            disabled: !hasImage,
+            onClick: () => {
+              void runAiDetect({ auto: false });
+            },
+          },
+          { signal },
+        );
 
         // Selected mask inspector
         const maskBox = el("section", "io-inspector-card");
@@ -326,7 +405,7 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
         errorBox.setAttribute("role", "alert");
         statusBar.append(maskSummary, errorBox);
 
-        sidebar.append(titleField, deckField, modeField, replaceRow, maskBox, statusBar);
+        sidebar.append(titleField, deckField, modeField, replaceRow, aiBox, maskBox, statusBar);
         body.append(stageCol, sidebar);
         root.append(header, body);
         container.append(root);
@@ -478,6 +557,97 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
               : `${masks.length} maszk → ${cardCount} tanulókártya`;
 
           btnSave.disabled = saving || !hasImage || masks.length === 0;
+          btnAiCancel.hidden = !aiBusy;
+          aiDetectBtnHandle.update({
+            label: aiBusy ? "AI elemzés…" : "AI automatikus kitakarás",
+            disabled: aiBusy || saving || !hasImage,
+          });
+        }
+
+        function cancelActiveAiDetect(statusMsg?: string): void {
+          aiGeneration += 1;
+          if (activeAiRequestId) {
+            const reqId = activeAiRequestId;
+            activeAiRequestId = null;
+            void ctx.call("cancel-detect", { requestId: reqId }).catch(() => undefined);
+          }
+          if (aiBusy) {
+            aiBusy = false;
+            if (statusMsg !== undefined && !signal.aborted) {
+              aiStatusEl.textContent = statusMsg;
+            }
+            if (!signal.aborted) updateControls();
+          }
+        }
+
+        btnAiCancel.addEventListener(
+          "click",
+          () => cancelActiveAiDetect("AI elemzés megszakítva."),
+          { signal },
+        );
+
+        async function runAiDetect(opts: { auto: boolean }): Promise<void> {
+          if (!hasImage || signal.aborted) return;
+          if (aiBusy) cancelActiveAiDetect();
+
+          const gen = ++aiGeneration;
+          const requestId = crypto.randomUUID();
+          activeAiRequestId = requestId;
+          aiBusy = true;
+          showError("");
+          aiStatusEl.textContent = opts.auto
+            ? "Automatikus AI felirat-felismerés folyamatban…"
+            : "AI képelemzés folyamatban…";
+          updateControls();
+
+          try {
+            const payload: DetectMasksInput = {
+              requestId,
+              ...(uploadedImage
+                ? { imageBase64: uploadedImage.base64 }
+                : { imageId: existingNote?.imageId ?? activeProposal?.imageId }),
+              ...(aiFocusInput.value.trim() ? { focus: aiFocusInput.value.trim() } : {}),
+              ...(titleInput.value.trim() ? { titleHint: titleInput.value.trim() } : {}),
+              modeHint: modeSelect.value as OcclusionMode,
+            };
+
+            const res = await ctx.call<DetectMasksResult>("detect-masks", payload);
+            if (signal.aborted || gen !== aiGeneration) return;
+
+            if (opts.auto && masks.length > 0) {
+              aiStatusEl.textContent =
+                "A kézi maszkok megmaradtak — az AI javaslatot nem írtuk felül.";
+              return;
+            }
+
+            pushHistory();
+            masks = cloneMasks(res.masks);
+            selectedIds.clear();
+            if (!titleInput.value.trim() && res.title) {
+              titleInput.value = res.title;
+            }
+            aiStatusEl.textContent = `${res.masks.length} maszk felismerve (${res.modelUsed}) · Ctrl+Z visszavonja.`;
+            tool = "select";
+            stage.setPanToolActive(false);
+            renderAll();
+          } catch (cause) {
+            if (signal.aborted || gen !== aiGeneration) return;
+            const msg = cause instanceof Error ? cause.message : String(cause);
+            aiStatusEl.textContent = "";
+            if (!opts.auto) {
+              showError(msg);
+            } else {
+              aiStatusEl.textContent = `Automatikus felismerés sikertelen: ${msg}`;
+            }
+          } finally {
+            if (activeAiRequestId === requestId) {
+              activeAiRequestId = null;
+            }
+            if (gen === aiGeneration) {
+              aiBusy = false;
+              if (!signal.aborted) updateControls();
+            }
+          }
         }
 
         function renderOverlay(): void {
@@ -613,6 +783,7 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
         async function loadFile(file: Blob, fallbackName?: string): Promise<void> {
           try {
             showError("");
+            cancelActiveAiDetect();
             const prepared = await prepareImageForUpload(file);
             if (signal.aborted) {
               URL.revokeObjectURL(prepared.previewUrl);
@@ -638,6 +809,12 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
               titleInput.value = fallbackName.replace(/\.[^.]+$/, "").slice(0, 200);
             }
             renderAll();
+
+            // Auto-detect masks on paste/drop/upload for new empty cards when enabled
+            const autoEnabled = aiSettings?.autoDetectOnPaste !== false;
+            if (autoEnabled && !existingNote && !activeProposal && masks.length === 0) {
+              void runAiDetect({ auto: true });
+            }
           } catch (cause) {
             showError(cause instanceof Error ? cause.message : String(cause));
           }
@@ -1018,7 +1195,7 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
             try {
               showError("");
               if (!hasImage) throw new Error("Előbb válassz ki egy képet.");
-              const deckId = deckSelect.value;
+              let deckId = deckSelect.value;
               if (!deckId) throw new Error("Válassz egy paklit.");
               const meta = validateNoteMetadata(titleInput.value, imageWidth, imageHeight);
               const validMasks = validateMasks(masks);
@@ -1026,8 +1203,18 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
               saving = true;
               updateControls();
 
+              if (deckId === "__create_new__") {
+                const name = newDeckNameInput?.value.trim() || activeProposal?.suggestedDeckName || "Általános";
+                const createdDeckState = await ctx.call<StateSnapshot>("create-deck", { name });
+                if (signal.aborted) return;
+                const created = createdDeckState.decks[createdDeckState.decks.length - 1];
+                if (!created) throw new Error("A pakli létrehozása sikertelen.");
+                deckId = created.id;
+              }
+
               const payload: SaveNoteInput = {
                 ...(existingNote ? { id: existingNote.id } : {}),
+                ...(activeProposal ? { proposalId: activeProposal.id } : {}),
                 deckId,
                 title: meta.title,
                 mode: modeSelect.value as OcclusionMode,
@@ -1057,17 +1244,18 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
           { signal },
         );
 
-        // Async load of existing note image AFTER openSurface mounted synchronously
-        if (existingNote) {
+        // Async load of existing note or proposal image AFTER openSurface mounted synchronously
+        const initialImageOwner = existingNote ?? activeProposal;
+        if (initialImageOwner) {
           void imageCache
-            .acquireImageUrl(existingNote.imageId)
+            .acquireImageUrl(initialImageOwner.imageId)
             .then((acquired) => {
               if (signal.aborted) {
                 acquired.release();
                 return;
               }
               acquiredExisting = acquired;
-              stage.setImage(acquired.url, existingNote.imageWidth, existingNote.imageHeight);
+              stage.setImage(acquired.url, initialImageOwner.imageWidth, initialImageOwner.imageHeight);
               renderAll();
             })
             .catch((cause) => {
@@ -1078,6 +1266,8 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
         renderAll();
 
         return () => {
+          cancelActiveAiDetect();
+          aiDetectBtnHandle.dispose();
           scope.abort();
           if (acquiredExisting) {
             acquiredExisting.release();

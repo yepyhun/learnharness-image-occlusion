@@ -1,7 +1,20 @@
 import crypto from "node:crypto";
-import type { PluginBackendContext } from "learnharness-plugin-api";
-import { syncNoteCards, validateMasks, validateNoteMetadata } from "./geometry.ts";
-import { deleteImageFile, readOwnedImage, UUID_RE, writeImageAtomic } from "./image-store.ts";
+import type {
+  PluginBackendContext,
+  PluginInference,
+  PluginLearningData,
+} from "learnharness-plugin-api";
+import { registerOcclusionAgentContributions } from "./agent-tools.ts";
+import { MAX_TITLE_LEN, syncNoteCards, validateMasks, validateNoteMetadata } from "./geometry.ts";
+import { resolveImageSource, type ResolveImageSourceInput } from "./image-sources.ts";
+import {
+  decodeAndValidateBase64Image,
+  deleteImageFile,
+  readImageDimensions,
+  readOwnedImage,
+  UUID_RE,
+  writeImageAtomic,
+} from "./image-store.ts";
 import {
   canIntroduceNewCard,
   countNewIntroducedToday,
@@ -10,29 +23,47 @@ import {
   rate,
   studyDay,
 } from "./scheduler.ts";
-import { JsonStore } from "./store.ts";
+import { isImageReferenced, JsonStore, pruneProposals } from "./store.ts";
 import type {
+  AiSettings,
+  CancelDetectResult,
+  CommitProposalInput,
+  CommitProposalResult,
   DeckStats,
+  DetectMasksInput,
+  DetectMasksResult,
+  DismissProposalResult,
   FsrsSettings,
+  GetProposalResult,
   GlobalStats,
   ImageExt,
   ImageMime,
   ImagePayload,
+  ListVisionModelsResult,
   NextReviewResult,
   OcclusionCard,
   OcclusionDeck,
   OcclusionMode,
   OcclusionNote,
+  OcclusionProposal,
   PracticeQueueItem,
   PracticeQueueResult,
-  RateCardInput,
+  ProposalToolDetails,
   RateCardResult,
   Rating,
+  RegenerateProposalInput,
+  RegenerateProposalResult,
   SaveNoteInput,
   SaveNoteResult,
   StateSnapshot,
   StoreState,
 } from "./types.ts";
+import {
+  detectOcclusionMasks,
+  listEligibleVisionModels,
+  MAX_FOCUS_LEN,
+  resolveActiveVisionDefault,
+} from "./vision.ts";
 
 const MAX_TICKETS = 200;
 const VALID_MODES = new Set<OcclusionMode>(["hide-all-guess-one", "hide-one-guess-one"]);
@@ -49,6 +80,9 @@ export interface BackendServiceOptions {
   clock?: () => number;
   store?: JsonStore;
   onChanged?: () => void;
+  inference?: PluginInference;
+  learning?: PluginLearningData;
+  activationSignal?: AbortSignal;
 }
 
 function asRecord(input: unknown, name: string): Record<string, unknown> {
@@ -92,6 +126,31 @@ function validateStepsArray(raw: unknown, label: string): number[] {
   return steps;
 }
 
+function validateOptionalFocus(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  if (typeof raw !== "string") throw new Error("A fókusz szöveges mező lehet.");
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length > MAX_FOCUS_LEN) {
+    throw new Error(`A fókusz legfeljebb ${MAX_FOCUS_LEN} karakter lehet.`);
+  }
+  return trimmed;
+}
+
+function queueImageRemovalIfUnreferenced(
+  draft: StoreState,
+  imageId: string,
+  imageExt: ImageExt,
+): void {
+  if (isImageReferenced(draft, imageId)) return;
+  const exists = draft.pendingImageRemovals.some(
+    (item) => item.imageId === imageId && item.imageExt === imageExt,
+  );
+  if (!exists) {
+    draft.pendingImageRemovals.push({ imageId, imageExt });
+  }
+}
+
 function computeStreakDays(logs: StoreState["logs"], now: number, dayStart: number): number {
   if (logs.length === 0) return 0;
   const activeDays = new Set<string>();
@@ -112,7 +171,7 @@ function computeStreakDays(logs: StoreState["logs"], now: number, dayStart: numb
 }
 
 function buildSnapshot(state: StoreState, now: number): StateSnapshot {
-  const { settings, decks, notes, cards, logs } = state;
+  const { settings, aiSettings, decks, notes, cards, logs } = state;
   const today = studyDay(now, settings.dayStart);
   const byDeck: Record<string, DeckStats> = {};
   const deckMap = new Map<string, OcclusionDeck>();
@@ -189,6 +248,7 @@ function buildSnapshot(state: StoreState, now: number): StateSnapshot {
   return {
     revision: state.revision,
     settings: state.settings,
+    aiSettings: state.aiSettings,
     decks: state.decks,
     notes: state.notes,
     cards: state.cards,
@@ -200,7 +260,67 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
   const clock = options.clock ?? (() => Date.now());
   const store = options.store ?? new JsonStore(dataDir);
   const notify = options.onChanged ?? (() => undefined);
+  const inference = options.inference;
+  const learning = options.learning;
+  const activationSignal = options.activationSignal;
   const tickets = new Map<string, ActiveTicket>();
+  const activeDetections = new Map<string, AbortController>();
+
+  function abortAllDetections(): void {
+    for (const [, controller] of activeDetections) {
+      controller.abort(new Error("A plugin leállt, a képelemzés megszakítva."));
+    }
+    activeDetections.clear();
+  }
+
+  if (activationSignal) {
+    if (activationSignal.aborted) {
+      abortAllDetections();
+    } else {
+      activationSignal.addEventListener("abort", abortAllDetections, { once: true });
+    }
+  }
+
+  function requireInference(): PluginInference {
+    if (!inference) {
+      throw new Error("A Vision AI szolgáltatás jelenleg nem érhető el ebben a futási környezetben.");
+    }
+    return inference;
+  }
+
+  function requireLearning(): PluginLearningData {
+    if (!learning) {
+      throw new Error("A chat-adatok elérése jelenleg nem elérhető ebben a futási környezetben.");
+    }
+    return learning;
+  }
+
+  function findOwnedImageMeta(
+    state: StoreState,
+    imageId: string,
+  ): { imageId: string; imageExt: ImageExt; imageMime: ImageMime; imageWidth: number; imageHeight: number } | null {
+    const note = state.notes.find((n) => n.imageId === imageId);
+    if (note) {
+      return {
+        imageId: note.imageId,
+        imageExt: note.imageExt,
+        imageMime: note.imageMime,
+        imageWidth: note.imageWidth,
+        imageHeight: note.imageHeight,
+      };
+    }
+    const prop = state.proposals.find((p) => p.imageId === imageId);
+    if (prop) {
+      return {
+        imageId: prop.imageId,
+        imageExt: prop.imageExt,
+        imageMime: prop.imageMime,
+        imageWidth: prop.imageWidth,
+        imageHeight: prop.imageHeight,
+      };
+    }
+    return null;
+  }
 
   function putTicket(ticketId: string, ticket: ActiveTicket): void {
     if (tickets.size >= MAX_TICKETS) {
@@ -264,14 +384,18 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
       draft.decks.splice(idx, 1);
 
       const removedNoteIds = new Set<string>();
+      const removedImages: Array<{ imageId: string; imageExt: ImageExt }> = [];
       draft.notes = draft.notes.filter((note) => {
         if (note.deckId === input.id) {
           removedNoteIds.add(note.id);
-          draft.pendingImageRemovals.push({ imageId: note.imageId, imageExt: note.imageExt });
+          removedImages.push({ imageId: note.imageId, imageExt: note.imageExt });
           return false;
         }
         return true;
       });
+      for (const img of removedImages) {
+        queueImageRemovalIfUnreferenced(draft, img.imageId, img.imageExt);
+      }
       draft.cards = draft.cards.filter((card) => card.deckId !== input.id && !removedNoteIds.has(card.noteId));
       // ReviewLog is append-only and never deleted.
     });
@@ -289,6 +413,11 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
       throw new Error("Érvénytelen kitakarási mód.");
     }
 
+    const proposalId =
+      typeof input.proposalId === "string" && input.proposalId.trim()
+        ? input.proposalId.trim()
+        : undefined;
+
     const normalizedMasks = validateMasks(input.masks);
     const current = store.getState();
     const deck = current.decks.find((d) => d.id === input.deckId);
@@ -298,12 +427,39 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
     if (input.id && !existingNote) {
       throw new Error("A szerkesztendő kártya nem található.");
     }
-    if (!existingNote && !input.image) {
+    if (existingNote && proposalId) {
+      throw new Error("Meglévő kártya frissítésekor nem adható meg proposalId.");
+    }
+
+    let sourceProposal: OcclusionProposal | null = null;
+    if (!existingNote && proposalId) {
+      sourceProposal = current.proposals.find((p) => p.id === proposalId) ?? null;
+      if (!sourceProposal) {
+        throw new Error("A hivatkozott kártyajavaslat nem található.");
+      }
+      if (sourceProposal.status !== "pending") {
+        throw new Error(
+          sourceProposal.status === "saved"
+            ? "Ez a kártyajavaslat már mentve lett."
+            : "Ez a kártyajavaslat el lett vetve, nem menthető.",
+        );
+      }
+    }
+
+    if (!existingNote && !input.image && !sourceProposal) {
       throw new Error("Új kártyához kép megadása kötelező.");
     }
 
-    const width = input.image ? input.image.width : existingNote!.imageWidth;
-    const height = input.image ? input.image.height : existingNote!.imageHeight;
+    const width = input.image
+      ? input.image.width
+      : existingNote
+        ? existingNote.imageWidth
+        : sourceProposal!.imageWidth;
+    const height = input.image
+      ? input.image.height
+      : existingNote
+        ? existingNote.imageHeight
+        : sourceProposal!.imageHeight;
     const meta = validateNoteMetadata(input.title, width, height);
 
     let writtenImage: { imageId: string; ext: ImageExt; mime: ImageMime } | null = null;
@@ -324,36 +480,81 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
           throw new Error("A szerkesztendő kártya időközben törlődött.");
         }
         const prevNote = prevIdx >= 0 ? draft.notes[prevIdx]! : null;
-        const existingNoteCards = draft.cards.filter((c) => c.noteId === noteId);
 
+        let draftProposal: OcclusionProposal | null = null;
+        if (!prevNote && proposalId) {
+          draftProposal = draft.proposals.find((p) => p.id === proposalId) ?? null;
+          if (!draftProposal) {
+            throw new Error("A hivatkozott kártyajavaslat időközben törlődött.");
+          }
+          if (draftProposal.status !== "pending") {
+            throw new Error(
+              draftProposal.status === "saved"
+                ? "Ez a kártyajavaslat már mentve lett."
+                : "Ez a kártyajavaslat időközben el lett vetve.",
+            );
+          }
+        }
+
+        const existingNoteCards = draft.cards.filter((c) => c.noteId === noteId);
         const synced = syncNoteCards(prevNote, normalizedMasks, existingNoteCards, input.deckId, now, noteId);
+
+        const imageId = writtenImage
+          ? writtenImage.imageId
+          : prevNote
+            ? prevNote.imageId
+            : draftProposal!.imageId;
+        const imageExt = writtenImage
+          ? writtenImage.ext
+          : prevNote
+            ? prevNote.imageExt
+            : draftProposal!.imageExt;
+        const imageMime = writtenImage
+          ? writtenImage.mime
+          : prevNote
+            ? prevNote.imageMime
+            : draftProposal!.imageMime;
+        const imageWidth = writtenImage
+          ? meta.imageWidth
+          : prevNote
+            ? meta.imageWidth
+            : draftProposal!.imageWidth;
+        const imageHeight = writtenImage
+          ? meta.imageHeight
+          : prevNote
+            ? meta.imageHeight
+            : draftProposal!.imageHeight;
 
         const nextNote: OcclusionNote = {
           id: noteId,
           deckId: input.deckId,
           title: meta.title,
-          imageId: writtenImage ? writtenImage.imageId : prevNote!.imageId,
-          imageExt: writtenImage ? writtenImage.ext : prevNote!.imageExt,
-          imageMime: writtenImage ? writtenImage.mime : prevNote!.imageMime,
-          imageWidth: meta.imageWidth,
-          imageHeight: meta.imageHeight,
+          imageId,
+          imageExt,
+          imageMime,
+          imageWidth,
+          imageHeight,
           mode: input.mode,
           masks: synced.normalizedMasks,
           createdAt: prevNote ? prevNote.createdAt : now,
           updatedAt: now,
         };
 
-        if (prevNote && writtenImage && prevNote.imageId !== writtenImage.imageId) {
-          draft.pendingImageRemovals.push({
-            imageId: prevNote.imageId,
-            imageExt: prevNote.imageExt,
-          });
-        }
-
         if (prevIdx >= 0) {
           draft.notes[prevIdx] = nextNote;
         } else {
           draft.notes.push(nextNote);
+        }
+
+        if (prevNote && writtenImage && prevNote.imageId !== writtenImage.imageId) {
+          queueImageRemovalIfUnreferenced(draft, prevNote.imageId, prevNote.imageExt);
+        }
+
+        if (draftProposal) {
+          draftProposal.status = "saved";
+          draftProposal.savedNoteId = noteId;
+          draftProposal.savedDeckId = input.deckId;
+          draftProposal.updatedAt = now;
         }
 
         draft.cards = [...draft.cards.filter((c) => c.noteId !== noteId), ...synced.nextCards];
@@ -380,7 +581,7 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
       if (idx === -1) throw new Error("A törlendő kártya nem található.");
       const [removed] = draft.notes.splice(idx, 1);
       if (removed) {
-        draft.pendingImageRemovals.push({ imageId: removed.imageId, imageExt: removed.imageExt });
+        queueImageRemovalIfUnreferenced(draft, removed.imageId, removed.imageExt);
       }
       draft.cards = draft.cards.filter((c) => c.noteId !== input.id);
     });
@@ -396,7 +597,7 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
       throw new Error("Invalid image UUID");
     }
     const state = store.getState();
-    const owner = state.notes.find((n) => n.imageId === imageId);
+    const owner = findOwnedImageMeta(state, imageId);
     if (!owner) {
       throw new Error("A kép nem található vagy nem tartozik aktív kártyához (tulajdonjog-ellenőrzés).");
     }
@@ -461,7 +662,6 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
     reviewDueList.sort((a, b) => a.schedule.due - b.schedule.due || (a.id < b.id ? -1 : 1));
     newEligible.sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
 
-    // Cap counted new cards per deck to each deck's remaining daily new limit
     const cappedNew: OcclusionCard[] = [];
     const quotaLeft = new Map(newRemainingByDeck);
     for (const c of newEligible) {
@@ -507,7 +707,6 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
   async function rateCard(rawInput: unknown): Promise<RateCardResult> {
     const input = asRecord(rawInput, "rate-card");
 
-    // Strictly forbid client-supplied timestamp
     if (Object.prototype.hasOwnProperty.call(input, "now") && input.now !== undefined) {
       throw new Error("A kliens oldali 'now' időbélyeg nem engedélyezett.");
     }
@@ -532,7 +731,6 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
 
     const validRating = rating as Rating;
 
-    // 1. Idempotency check BEFORE ticketId lookup
     const preState = store.getState();
     const existingReq = preState.recentRateRequests.find((r) => r.requestId === requestId);
     if (existingReq) {
@@ -546,7 +744,6 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
       throw new Error("Eltérő payload ugyanazzal a requestId azonosítóval (conflict).");
     }
 
-    // 2. ticketId lookup & stale validation
     const ticket = tickets.get(ticketId);
     if (!ticket) {
       throw new Error("Érvénytelen vagy lejárt ismétlési jegy (ticketId).");
@@ -559,7 +756,6 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
     let deduplicated = false;
 
     await store.change((draft) => {
-      // Re-check idempotency inside serialized transaction
       const dup = draft.recentRateRequests.find((r) => r.requestId === requestId);
       if (dup) {
         if (dup.cardId === cardId && dup.rating === validRating && dup.ticketId === ticketId) {
@@ -634,7 +830,6 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
   }
 
   async function getPracticeQueue(rawInput: unknown = {}): Promise<PracticeQueueResult> {
-    // Strictly read-only: 0 store mutations, 0 tickets, 0 logs
     const input = rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)
       ? (rawInput as Record<string, unknown>)
       : {};
@@ -665,6 +860,7 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
   async function saveSettings(rawInput: unknown): Promise<StateSnapshot> {
     const input = asRecord(rawInput, "save-settings");
     const patch: Partial<FsrsSettings> = {};
+    const aiPatch: Partial<AiSettings> = {};
 
     if (input.retention !== undefined) {
       if (
@@ -693,11 +889,558 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
       patch.defaultNewLimit = validateNewLimit(input.defaultNewLimit);
     }
 
+    if (input.aiSettings !== undefined) {
+      const aiObj = asRecord(input.aiSettings, "save-settings.aiSettings");
+      if (Object.prototype.hasOwnProperty.call(aiObj, "visionModel")) {
+        if (aiObj.visionModel === null) {
+          aiPatch.visionModel = null;
+        } else {
+          const vm = asRecord(aiObj.visionModel, "save-settings.aiSettings.visionModel");
+          if (
+            typeof vm.provider !== "string" ||
+            !vm.provider.trim() ||
+            vm.provider.trim().length > 120 ||
+            typeof vm.id !== "string" ||
+            !vm.id.trim() ||
+            vm.id.trim().length > 200
+          ) {
+            throw new Error("Érvénytelen Vision modell választás.");
+          }
+          const provider = vm.provider.trim();
+          const id = vm.id.trim();
+          if (provider === "claude-code") {
+            throw new Error("A claude-code provider nem támogatott közvetlen Vision képelemzéshez.");
+          }
+          aiPatch.visionModel = { provider, id };
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(aiObj, "autoDetectOnPaste")) {
+        if (typeof aiObj.autoDetectOnPaste !== "boolean") {
+          throw new Error("Az automatikus felismerés beállítása logikai érték lehet.");
+        }
+        aiPatch.autoDetectOnPaste = aiObj.autoDetectOnPaste;
+      }
+    }
+
     await store.change((draft) => {
       draft.settings = { ...draft.settings, ...patch };
+      if (Object.keys(aiPatch).length > 0) {
+        draft.aiSettings = { ...draft.aiSettings, ...aiPatch };
+      }
     });
     notify();
     return buildSnapshot(store.getState(), clock());
+  }
+
+  async function listVisionModels(): Promise<ListVisionModelsResult> {
+    const inf = requireInference();
+    const catalog = await inf.catalog();
+    return {
+      models: listEligibleVisionModels(catalog),
+      activeDefault: resolveActiveVisionDefault(catalog),
+      aiSettings: store.getState().aiSettings,
+    };
+  }
+
+  async function detectMasks(rawInput: unknown): Promise<DetectMasksResult> {
+    const inf = requireInference();
+    const input = asRecord(rawInput, "detect-masks") as unknown as DetectMasksInput;
+
+    const hasBase64 = typeof input.imageBase64 === "string" && input.imageBase64.length > 0;
+    const hasImageId = typeof input.imageId === "string" && input.imageId.length > 0;
+    if (hasBase64 === hasImageId) {
+      throw new Error(
+        hasBase64
+          ? "Egyszerre csak imageBase64 vagy imageId adható meg (kölcsönösen kizáró)."
+          : "A képelemzéshez kötelező imageBase64 vagy imageId megadása.",
+      );
+    }
+
+    const focus = validateOptionalFocus(input.focus);
+    const titleHint = typeof input.titleHint === "string" ? input.titleHint.trim().slice(0, MAX_TITLE_LEN) : undefined;
+    const modeHint =
+      typeof input.modeHint === "string" && VALID_MODES.has(input.modeHint as OcclusionMode)
+        ? (input.modeHint as OcclusionMode)
+        : undefined;
+
+    let requestId: string;
+    if (input.requestId !== undefined) {
+      if (typeof input.requestId !== "string" || input.requestId.length < 1 || input.requestId.length > 128) {
+        throw new Error("Érvénytelen requestId.");
+      }
+      requestId = input.requestId;
+    } else {
+      requestId = crypto.randomUUID();
+    }
+
+    let imageBase64: string;
+    let imageMime: ImageMime;
+    let imageWidth: number;
+    let imageHeight: number;
+
+    const state = store.getState();
+
+    if (hasImageId) {
+      const imageId = input.imageId!;
+      if (!UUID_RE.test(imageId)) {
+        throw new Error("Invalid image UUID");
+      }
+      const owner = findOwnedImageMeta(state, imageId);
+      if (!owner) {
+        throw new Error("A kép nem található vagy nem tartozik aktív kártyához/javaslathoz.");
+      }
+      const buf = readOwnedImage(dataDir, owner.imageId, owner.imageExt);
+      const dims = readImageDimensions(buf, owner.imageExt);
+      imageBase64 = buf.toString("base64");
+      imageMime = owner.imageMime;
+      imageWidth = dims.width;
+      imageHeight = dims.height;
+    } else {
+      const decoded = decodeAndValidateBase64Image(input.imageBase64);
+      const dims = readImageDimensions(decoded.buffer, decoded.ext);
+      imageBase64 = input.imageBase64!;
+      imageMime = decoded.mime;
+      imageWidth = dims.width;
+      imageHeight = dims.height;
+    }
+
+    // Cancel any existing detection with the same requestId
+    const prevCtrl = activeDetections.get(requestId);
+    if (prevCtrl) {
+      prevCtrl.abort(new Error("Felülírt kérés"));
+      activeDetections.delete(requestId);
+    }
+
+    const controller = new AbortController();
+    activeDetections.set(requestId, controller);
+    const combinedSignal = activationSignal
+      ? AbortSignal.any([controller.signal, activationSignal])
+      : controller.signal;
+
+    try {
+      const detected = await detectOcclusionMasks({
+        inference: inf,
+        aiSettings: state.aiSettings,
+        imageBase64,
+        imageMime,
+        imageWidth,
+        imageHeight,
+        focus,
+        titleHint,
+        modeHint,
+        signal: combinedSignal,
+        clock,
+      });
+
+      return {
+        title: detected.title,
+        mode: detected.mode,
+        masks: detected.masks,
+        modelUsed: detected.modelUsed,
+        imageWidth,
+        imageHeight,
+      };
+    } finally {
+      if (activeDetections.get(requestId) === controller) {
+        activeDetections.delete(requestId);
+      }
+    }
+  }
+
+  async function cancelDetect(rawInput: unknown): Promise<CancelDetectResult> {
+    const input = asRecord(rawInput, "cancel-detect");
+    const requestId = input.requestId;
+    if (typeof requestId !== "string" || requestId.length < 1 || requestId.length > 128) {
+      throw new Error("Érvénytelen requestId.");
+    }
+    const controller = activeDetections.get(requestId);
+    if (!controller) {
+      return { cancelled: false };
+    }
+    activeDetections.delete(requestId);
+    controller.abort(new Error("A felhasználó megszakította a képelemzést."));
+    return { cancelled: true };
+  }
+
+  async function createProposalFromChat(
+    chatId: string,
+    rawInput: unknown,
+    signal?: AbortSignal,
+  ): Promise<{ proposal: OcclusionProposal; details: ProposalToolDetails }> {
+    const inf = requireInference();
+    const learn = requireLearning();
+    const input =
+      rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)
+        ? (rawInput as Record<string, unknown>)
+        : {};
+
+    const resolvedImg = resolveImageSource(learn, chatId, input as ResolveImageSourceInput);
+    const focus = validateOptionalFocus(input.focus);
+    const suggestedDeckName =
+      typeof input.deckName === "string" && input.deckName.trim()
+        ? validateDeckName(input.deckName)
+        : undefined;
+    const titleHint =
+      typeof input.title === "string" && input.title.trim()
+        ? input.title.trim().slice(0, MAX_TITLE_LEN)
+        : undefined;
+    const modeHint =
+      typeof input.mode === "string" && VALID_MODES.has(input.mode as OcclusionMode)
+        ? (input.mode as OcclusionMode)
+        : undefined;
+
+    const combinedSignal =
+      signal && activationSignal
+        ? AbortSignal.any([signal, activationSignal])
+        : signal ?? activationSignal;
+
+    const aiSettings = store.getState().aiSettings;
+    const detected = await detectOcclusionMasks({
+      inference: inf,
+      aiSettings,
+      imageBase64: resolvedImg.base64,
+      imageMime: resolvedImg.mime,
+      imageWidth: resolvedImg.width,
+      imageHeight: resolvedImg.height,
+      focus,
+      titleHint,
+      modeHint,
+      signal: combinedSignal,
+      clock,
+    });
+
+    const written = writeImageAtomic(dataDir, resolvedImg.base64);
+    const now = clock();
+    const proposal: OcclusionProposal = {
+      id: crypto.randomUUID(),
+      chatId,
+      status: "pending",
+      sourceKind: resolvedImg.sourceKind,
+      title: titleHint || detected.title,
+      ...(suggestedDeckName ? { suggestedDeckName } : {}),
+      ...(focus ? { focus } : {}),
+      mode: modeHint ?? detected.mode,
+      imageId: written.imageId,
+      imageExt: written.ext,
+      imageMime: written.mime,
+      imageWidth: resolvedImg.width,
+      imageHeight: resolvedImg.height,
+      masks: detected.masks,
+      modelUsed: detected.modelUsed,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    try {
+      await store.change((draft) => {
+        draft.proposals.push(proposal);
+        pruneProposals(draft, now);
+      });
+    } catch (error) {
+      deleteImageFile(dataDir, written.imageId, written.ext);
+      throw error;
+    }
+
+    await store.flushPendingImageRemovals();
+    notify();
+
+    const details: ProposalToolDetails = {
+      proposalId: proposal.id,
+      title: proposal.title,
+      maskCount: proposal.masks.length,
+      imageWidth: proposal.imageWidth,
+      imageHeight: proposal.imageHeight,
+      mode: proposal.mode,
+      ...(proposal.suggestedDeckName ? { suggestedDeckName: proposal.suggestedDeckName } : {}),
+      modelUsed: proposal.modelUsed,
+    };
+
+    return { proposal, details };
+  }
+
+  async function getProposal(rawInput: unknown): Promise<GetProposalResult> {
+    const input = asRecord(rawInput, "get-proposal");
+    const proposalId = input.proposalId;
+    if (typeof proposalId !== "string" || !proposalId.trim()) {
+      throw new Error("A proposalId megadása kötelező.");
+    }
+    const state = store.getState();
+    const proposal = state.proposals.find((p) => p.id === proposalId);
+    if (!proposal) {
+      throw new Error("A kártyajavaslat nem található (lehet, hogy korábban lejárt vagy törlődött).");
+    }
+
+    let defaultDeckId: string | null = null;
+    if (proposal.savedDeckId && state.decks.some((d) => d.id === proposal.savedDeckId)) {
+      defaultDeckId = proposal.savedDeckId;
+    } else if (proposal.suggestedDeckName) {
+      const target = proposal.suggestedDeckName.trim().toLowerCase();
+      const matched = state.decks.find((d) => d.name.trim().toLowerCase() === target);
+      if (matched) defaultDeckId = matched.id;
+    }
+    if (!defaultDeckId) {
+      defaultDeckId = state.decks[0]?.id ?? null;
+    }
+
+    return {
+      proposal,
+      decks: state.decks,
+      defaultDeckId,
+    };
+  }
+
+  async function commitProposal(rawInput: unknown): Promise<CommitProposalResult> {
+    const input = asRecord(rawInput, "commit-proposal") as unknown as CommitProposalInput;
+    if (typeof input.proposalId !== "string" || !input.proposalId.trim()) {
+      throw new Error("A proposalId megadása kötelező.");
+    }
+    const proposalId = input.proposalId.trim();
+    const overrideTitle =
+      input.title !== undefined
+        ? validateNoteMetadata(input.title, 1, 1).title
+        : undefined;
+    const overrideMode =
+      input.mode !== undefined
+        ? (() => {
+            if (!VALID_MODES.has(input.mode)) throw new Error("Érvénytelen kitakarási mód.");
+            return input.mode;
+          })()
+        : undefined;
+    const explicitDeckId =
+      typeof input.deckId === "string" && input.deckId.trim() ? input.deckId.trim() : undefined;
+    const explicitNewDeckName =
+      typeof input.newDeckName === "string" && input.newDeckName.trim()
+        ? validateDeckName(input.newDeckName)
+        : undefined;
+
+    const now = clock();
+    let resultInfo!: {
+      noteId: string;
+      deckId: string;
+      deckName: string;
+      proposal: OcclusionProposal;
+      alreadySaved: boolean;
+    };
+
+    await store.change((draft) => {
+      const proposal = draft.proposals.find((p) => p.id === proposalId);
+      if (!proposal) {
+        throw new Error("A kártyajavaslat nem található.");
+      }
+
+      // Idempotent guard inside serialized transaction: 0 duplicate notes/cards!
+      if (proposal.status === "saved") {
+        const existingDeck = draft.decks.find((d) => d.id === proposal.savedDeckId);
+        resultInfo = {
+          noteId: proposal.savedNoteId ?? "",
+          deckId: proposal.savedDeckId ?? "",
+          deckName: existingDeck?.name ?? "",
+          proposal: structuredClone(proposal),
+          alreadySaved: true,
+        };
+        return;
+      }
+
+      if (proposal.status === "dismissed") {
+        throw new Error("Elvetett javaslat nem menthető közvetlenül; előbb generáld újra.");
+      }
+
+      // Resolve or create destination deck
+      let targetDeck: OcclusionDeck | undefined;
+      if (explicitDeckId) {
+        targetDeck = draft.decks.find((d) => d.id === explicitDeckId);
+        if (!targetDeck) throw new Error("A kiválasztott pakli nem található.");
+      } else if (explicitNewDeckName) {
+        const lower = explicitNewDeckName.toLowerCase();
+        targetDeck = draft.decks.find((d) => d.name.trim().toLowerCase() === lower);
+        if (!targetDeck) {
+          targetDeck = {
+            id: crypto.randomUUID(),
+            name: explicitNewDeckName,
+            newLimit: draft.settings.defaultNewLimit,
+            createdAt: now,
+            updatedAt: now,
+          };
+          draft.decks.push(targetDeck);
+        }
+      } else if (proposal.suggestedDeckName) {
+        const lower = proposal.suggestedDeckName.trim().toLowerCase();
+        targetDeck = draft.decks.find((d) => d.name.trim().toLowerCase() === lower);
+        if (!targetDeck) {
+          targetDeck = {
+            id: crypto.randomUUID(),
+            name: validateDeckName(proposal.suggestedDeckName),
+            newLimit: draft.settings.defaultNewLimit,
+            createdAt: now,
+            updatedAt: now,
+          };
+          draft.decks.push(targetDeck);
+        }
+      } else {
+        targetDeck = draft.decks[0];
+        if (!targetDeck) {
+          targetDeck = {
+            id: crypto.randomUUID(),
+            name: "Általános",
+            newLimit: draft.settings.defaultNewLimit,
+            createdAt: now,
+            updatedAt: now,
+          };
+          draft.decks.push(targetDeck);
+        }
+      }
+
+      const finalTitle = overrideTitle ?? proposal.title;
+      const finalMode = overrideMode ?? proposal.mode;
+      const validMasks = validateMasks(proposal.masks);
+      const meta = validateNoteMetadata(finalTitle, proposal.imageWidth, proposal.imageHeight);
+
+      const noteId = crypto.randomUUID();
+      const synced = syncNoteCards(null, validMasks, [], targetDeck.id, now, noteId);
+
+      const note: OcclusionNote = {
+        id: noteId,
+        deckId: targetDeck.id,
+        title: meta.title,
+        imageId: proposal.imageId,
+        imageExt: proposal.imageExt,
+        imageMime: proposal.imageMime,
+        imageWidth: proposal.imageWidth,
+        imageHeight: proposal.imageHeight,
+        mode: finalMode,
+        masks: synced.normalizedMasks,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      draft.notes.push(note);
+      draft.cards.push(...synced.nextCards);
+
+      proposal.status = "saved";
+      proposal.savedNoteId = noteId;
+      proposal.savedDeckId = targetDeck.id;
+      proposal.title = meta.title;
+      proposal.mode = finalMode;
+      proposal.updatedAt = now;
+
+      resultInfo = {
+        noteId,
+        deckId: targetDeck.id,
+        deckName: targetDeck.name,
+        proposal: structuredClone(proposal),
+        alreadySaved: false,
+      };
+    });
+
+    if (!resultInfo.alreadySaved) {
+      notify();
+    }
+
+    return {
+      ...resultInfo,
+      state: buildSnapshot(store.getState(), clock()),
+    };
+  }
+
+  async function dismissProposal(rawInput: unknown): Promise<DismissProposalResult> {
+    const input = asRecord(rawInput, "dismiss-proposal");
+    if (typeof input.proposalId !== "string" || !input.proposalId.trim()) {
+      throw new Error("A proposalId megadása kötelező.");
+    }
+    const proposalId = input.proposalId.trim();
+    const now = clock();
+    let updated!: OcclusionProposal;
+    let changed = false;
+
+    await store.change((draft) => {
+      const proposal = draft.proposals.find((p) => p.id === proposalId);
+      if (!proposal) throw new Error("A kártyajavaslat nem található.");
+      if (proposal.status === "saved") {
+        throw new Error("Ez a kártyajavaslat már mentve lett, nem vethető el.");
+      }
+      if (proposal.status === "pending") {
+        proposal.status = "dismissed";
+        proposal.updatedAt = now;
+        changed = true;
+      }
+      updated = structuredClone(proposal);
+    });
+
+    if (changed) notify();
+    return { proposal: updated };
+  }
+
+  async function regenerateProposal(rawInput: unknown): Promise<RegenerateProposalResult> {
+    const inf = requireInference();
+    const input = asRecord(rawInput, "regenerate-proposal") as unknown as RegenerateProposalInput;
+    if (typeof input.proposalId !== "string" || !input.proposalId.trim()) {
+      throw new Error("A proposalId megadása kötelező.");
+    }
+    const proposalId = input.proposalId.trim();
+    const nextFocus =
+      input.focus !== undefined ? validateOptionalFocus(input.focus) : undefined;
+
+    const preState = store.getState();
+    const snapshotProposal = preState.proposals.find((p) => p.id === proposalId);
+    if (!snapshotProposal) {
+      throw new Error("A kártyajavaslat nem található.");
+    }
+    if (snapshotProposal.status === "saved") {
+      throw new Error("A már mentett kártyajavaslat nem generálható újra.");
+    }
+
+    // Capture CAS preconditions BEFORE Vision inference
+    const expectedStatus = snapshotProposal.status;
+    const expectedUpdatedAt = snapshotProposal.updatedAt;
+
+    const buf = readOwnedImage(dataDir, snapshotProposal.imageId, snapshotProposal.imageExt);
+    const effectiveFocus = input.focus !== undefined ? nextFocus : snapshotProposal.focus;
+
+    const detected = await detectOcclusionMasks({
+      inference: inf,
+      aiSettings: preState.aiSettings,
+      imageBase64: buf.toString("base64"),
+      imageMime: snapshotProposal.imageMime,
+      imageWidth: snapshotProposal.imageWidth,
+      imageHeight: snapshotProposal.imageHeight,
+      focus: effectiveFocus,
+      titleHint: snapshotProposal.title,
+      modeHint: snapshotProposal.mode,
+      signal: activationSignal,
+      clock,
+    });
+
+    const now = clock();
+    let updated!: OcclusionProposal;
+
+    await store.change((draft) => {
+      const current = draft.proposals.find((p) => p.id === proposalId);
+      if (!current) {
+        throw new Error("A kártyajavaslat időközben törlődött (konfliktus).");
+      }
+      if (
+        current.status === "saved" ||
+        current.status !== expectedStatus ||
+        current.updatedAt !== expectedUpdatedAt
+      ) {
+        throw new Error(
+          "A kártyajavaslat időközben módosult vagy mentve lett (CAS konfliktus) — az újragenerálás elutasítva.",
+        );
+      }
+
+      current.status = "pending";
+      current.title = detected.title;
+      current.mode = detected.mode;
+      current.masks = detected.masks;
+      current.modelUsed = detected.modelUsed;
+      if (effectiveFocus) current.focus = effectiveFocus;
+      else delete current.focus;
+      current.updatedAt = now;
+      updated = structuredClone(current);
+    });
+
+    notify();
+    return { proposal: updated };
   }
 
   async function flushRemovals(): Promise<void> {
@@ -716,12 +1459,24 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
     rateCard,
     getPracticeQueue,
     saveSettings,
+    listVisionModels,
+    detectMasks,
+    cancelDetect,
+    createProposalFromChat,
+    getProposal,
+    commitProposal,
+    dismissProposal,
+    regenerateProposal,
     flushRemovals,
+    abortAllDetections,
   };
 }
 
 export function activate(ctx: PluginBackendContext): () => void {
   const service = createBackendService(ctx.dataDirectory, {
+    inference: ctx.inference,
+    learning: ctx.learning,
+    activationSignal: ctx.signal,
     onChanged: () => {
       if (!ctx.signal.aborted) {
         ctx.events.emit("changed");
@@ -744,9 +1499,18 @@ export function activate(ctx: PluginBackendContext): () => void {
     ctx.handle("rate-card", (input) => service.rateCard(input)),
     ctx.handle("get-practice-queue", (input) => service.getPracticeQueue(input)),
     ctx.handle("save-settings", (input) => service.saveSettings(input)),
+    ctx.handle("list-vision-models", () => service.listVisionModels()),
+    ctx.handle("detect-masks", (input) => service.detectMasks(input)),
+    ctx.handle("cancel-detect", (input) => service.cancelDetect(input)),
+    ctx.handle("get-proposal", (input) => service.getProposal(input)),
+    ctx.handle("commit-proposal", (input) => service.commitProposal(input)),
+    ctx.handle("dismiss-proposal", (input) => service.dismissProposal(input)),
+    ctx.handle("regenerate-proposal", (input) => service.regenerateProposal(input)),
+    registerOcclusionAgentContributions(ctx, service),
   ];
 
   const dispose = () => {
+    service.abortAllDetections();
     for (const unregister of unregisters.splice(0).reverse()) {
       unregister();
     }

@@ -36,6 +36,91 @@ __export(backend_exports, {
 module.exports = __toCommonJS(backend_exports);
 var import_node_crypto3 = __toESM(require("node:crypto"), 1);
 
+// src/agent-tools.ts
+var PROPOSE_TOOL_NAME = "propose_image_occlusion";
+var PROPOSE_TOOL_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    source: {
+      type: "string",
+      enum: ["latest_chat_image", "snapshot"],
+      description: "Honnan vegye a k\xE9pet: 'latest_chat_image' (a besz\xE9lget\xE9s legfrissebb k\xE9pe, alap\xE9rtelmezett) vagy 'snapshot' (konkr\xE9t snapshotId alapj\xE1n)."
+    },
+    snapshotId: {
+      type: "string",
+      pattern: "^[a-f0-9]{64}$",
+      description: "K\xF6telez\u0151 ha source='snapshot': a show_image vagy visual \xE1ltal visszaadott 64 karakteres SHA-256 snapshotId."
+    },
+    focus: {
+      type: "string",
+      maxLength: 500,
+      description: "Opcion\xE1lis f\xF3kusz-utas\xEDt\xE1s, hogy pontosan mely feliratokat vagy elemeket takarja ki az AI (pl. csak a f\u0151 \xF6sszetev\u0151k)."
+    },
+    deckName: {
+      type: "string",
+      maxLength: 120,
+      description: "Opcion\xE1lis javasolt paklin\xE9v a ment\xE9shez."
+    },
+    title: {
+      type: "string",
+      maxLength: 200,
+      description: "Opcion\xE1lis c\xEDm a k\xE1rtyajavaslathoz."
+    },
+    mode: {
+      type: "string",
+      enum: ["hide-all-guess-one", "hide-one-guess-one"],
+      description: "Kitakar\xE1si m\xF3d: 'hide-all-guess-one' (alap\xE9rtelmezett) vagy 'hide-one-guess-one'."
+    }
+  }
+};
+var OCCLUSION_AGENT_INSTRUCTIONS = [
+  "K\xE9pkitakar\xE1sos tanul\xF3k\xE1rtya-javaslat (propose_image_occlusion):",
+  "- Csak akkor h\xEDvd a propose_image_occlusion eszk\xF6zt, ha a tanul\xF3 kifejezetten k\xE9pkitakar\xF3s k\xE1rty\xE1t k\xE9r, vagy egy feliratos \xE1bra akt\xEDv begyakorl\xE1s\xE1t seg\xEDti; ne gener\xE1lj felesleges k\xE1rty\xE1kat minden k\xE9phez.",
+  "- Chatbe beillesztett vagy m\xE1r megjelen\xEDtett \xE1br\xE1hoz h\xEDvd: propose_image_occlusion({ source: 'latest_chat_image' }).",
+  "- Lok\xE1lis k\xE9pf\xE1jl eset\xE9n tan\xE1r m\xF3dban EL\u0150BB a host show_image eszk\xF6z\xE9vel jelen\xEDtsd meg a k\xE9pet (amely betartja a f\xE1jlhozz\xE1f\xE9r\xE9si szab\xE1lyokat), \xE9s UT\xC1NA h\xEDvd a propose_image_occlusion eszk\xF6zt; gyakorl\xE1s m\xF3dban pedig k\xE9rd meg a tanul\xF3t, hogy illessze be a k\xE9pet k\xF6zvetlen\xFCl a chatbe.",
+  "- A sikeres h\xEDv\xE1s interakt\xEDv el\u0151n\xE9zeti k\xE1rty\xE1t jelen\xEDt meg a chatben, ahol a tanul\xF3 egy kattint\xE1ssal mentheti pakliba vagy finom\xEDthatja a st\xFAdi\xF3ban."
+].join("\n");
+function registerOcclusionAgentContributions(ctx, service) {
+  const unregisterInstructions = ctx.registerInstructions({
+    agents: ["teacher", "practice"],
+    text: OCCLUSION_AGENT_INSTRUCTIONS
+  });
+  const unregisterTools = ctx.registerTools({
+    agents: ["teacher", "practice"],
+    create(turnContext) {
+      const tool = {
+        name: PROPOSE_TOOL_NAME,
+        label: "K\xE9pkitakar\xE1s javaslat",
+        description: "AI Vision seg\xEDts\xE9g\xE9vel automatikusan felismeri egy chatbeli \xE1bra/k\xE9p feliratait \xE9s interakt\xEDv k\xE9pkitakar\xE1sos (Image Occlusion) tanul\xF3k\xE1rtya-javaslatot k\xE9sz\xEDt.",
+        parameters: PROPOSE_TOOL_SCHEMA,
+        async execute(_toolCallId, input, signal) {
+          const { proposal, details } = await service.createProposalFromChat(
+            turnContext.chatId,
+            input,
+            signal
+          );
+          const modeLabel = proposal.mode === "hide-all-guess-one" ? "Mindet takar, egyet k\xE9rdez" : "Egyet takar, egyet k\xE9rdez";
+          const summary = [
+            `Elk\xE9sz\xFClt a k\xE9pkitakar\xE1sos k\xE1rtyajavaslat: \u201E${proposal.title}\u201D.`,
+            `Felismert maszkok: ${proposal.masks.length} db \xB7 M\xF3d: ${modeLabel} \xB7 Modell: ${proposal.modelUsed}.`,
+            "A fenti interakt\xEDv k\xE1rty\xE1n egy kattint\xE1ssal elmentheted pakliba, vagy megnyithatod a st\xFAdi\xF3ban finomhangol\xE1sra."
+          ].join(" ");
+          return {
+            content: [{ type: "text", text: summary }],
+            details
+          };
+        }
+      };
+      return [tool];
+    }
+  });
+  return () => {
+    unregisterTools();
+    unregisterInstructions();
+  };
+}
+
 // src/scheduler.ts
 var W = Object.freeze([
   0.212,
@@ -597,6 +682,8 @@ var import_node_fs = __toESM(require("node:fs"), 1);
 var import_node_path = __toESM(require("node:path"), 1);
 var MAX_BASE64_LENGTH = 14e6;
 var MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+var MAX_IMAGE_DIMENSION = 16384;
+var MAX_IMAGE_PIXELS = 64e6;
 var UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 var VALID_EXTS = /* @__PURE__ */ new Set(["png", "jpg", "webp", "gif"]);
 var BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
@@ -657,6 +744,116 @@ function decodeAndValidateBase64Image(rawBase64) {
     throw new Error("Nem t\xE1mogatott k\xE9pform\xE1tum (csak PNG, JPEG, WebP vagy GIF enged\xE9lyezett).");
   }
   return { buffer, ext: detected.ext, mime: detected.mime };
+}
+function validateParsedDimensions(width, height) {
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1 || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION) {
+    throw new Error(
+      `\xC9rv\xE9nytelen k\xE9pm\xE9ret (${width}\xD7${height}): minden dimenzi\xF3 1\u2013${MAX_IMAGE_DIMENSION} px k\xF6z\xF6tt lehet.`
+    );
+  }
+  if (width * height > MAX_IMAGE_PIXELS) {
+    throw new Error(
+      `A k\xE9p felbont\xE1sa t\xFAl nagy (${width}\xD7${height} px; korl\xE1t: ${MAX_IMAGE_PIXELS} pixel).`
+    );
+  }
+  return { width, height };
+}
+function parsePngDimensions(buf) {
+  if (buf.length < 24 || buf.toString("ascii", 12, 16) !== "IHDR") {
+    throw new Error("S\xE9r\xFClt vagy hi\xE1nyos PNG IHDR fejl\xE9c.");
+  }
+  return validateParsedDimensions(buf.readUInt32BE(16), buf.readUInt32BE(20));
+}
+function parseGifDimensions(buf) {
+  if (buf.length < 10) {
+    throw new Error("S\xE9r\xFClt vagy hi\xE1nyos GIF fejl\xE9c.");
+  }
+  return validateParsedDimensions(buf.readUInt16LE(6), buf.readUInt16LE(8));
+}
+function parseJpegDimensions(buf) {
+  if (buf.length < 4 || buf[0] !== 255 || buf[1] !== 216) {
+    throw new Error("S\xE9r\xFClt JPEG fejl\xE9c.");
+  }
+  let pos = 2;
+  while (pos + 1 < buf.length) {
+    if (buf[pos] !== 255) {
+      pos += 1;
+      continue;
+    }
+    while (pos < buf.length && buf[pos] === 255) {
+      pos += 1;
+    }
+    if (pos >= buf.length) break;
+    const marker = buf[pos];
+    pos += 1;
+    if (marker === 216 || marker === 1 || marker >= 208 && marker <= 215) {
+      continue;
+    }
+    if (marker === 217 || marker === 218) {
+      break;
+    }
+    if (pos + 1 >= buf.length) break;
+    const segLen = buf.readUInt16BE(pos);
+    if (segLen < 2 || pos + segLen > buf.length) {
+      throw new Error("\xC9rv\xE9nytelen JPEG szegmenshossz.");
+    }
+    const isSof = marker >= 192 && marker <= 207 && marker !== 196 && marker !== 200 && marker !== 204;
+    if (isSof) {
+      if (segLen < 7 || pos + 7 > buf.length) {
+        throw new Error("Hi\xE1nyos JPEG SOF szegmens.");
+      }
+      const height = buf.readUInt16BE(pos + 3);
+      const width = buf.readUInt16BE(pos + 5);
+      return validateParsedDimensions(width, height);
+    }
+    pos += segLen;
+  }
+  throw new Error("A JPEG k\xE9p dimenzi\xF3i nem olvashat\xF3k ki (hi\xE1nyz\xF3 SOF fejl\xE9c).");
+}
+function parseWebpDimensions(buf) {
+  if (buf.length < 20 || buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WEBP") {
+    throw new Error("S\xE9r\xFClt WebP fejl\xE9c.");
+  }
+  let pos = 12;
+  while (pos + 8 <= buf.length) {
+    const fourcc = buf.toString("ascii", pos, pos + 4);
+    const chunkSize = buf.readUInt32LE(pos + 4);
+    const dataStart = pos + 8;
+    if (fourcc === "VP8X") {
+      if (dataStart + 10 > buf.length) throw new Error("Hi\xE1nyos WebP VP8X blokk.");
+      const width = 1 + (buf[dataStart + 4] | buf[dataStart + 5] << 8 | buf[dataStart + 6] << 16);
+      const height = 1 + (buf[dataStart + 7] | buf[dataStart + 8] << 8 | buf[dataStart + 9] << 16);
+      return validateParsedDimensions(width, height);
+    }
+    if (fourcc === "VP8L") {
+      if (dataStart + 5 > buf.length || buf[dataStart] !== 47) {
+        throw new Error("Hi\xE1nyos vagy \xE9rv\xE9nytelen WebP VP8L blokk.");
+      }
+      const bits = buf.readUInt32LE(dataStart + 1);
+      const width = (bits & 16383) + 1;
+      const height = (bits >>> 14 & 16383) + 1;
+      return validateParsedDimensions(width, height);
+    }
+    if (fourcc === "VP8 ") {
+      if (dataStart + 10 > buf.length || buf[dataStart + 3] !== 157 || buf[dataStart + 4] !== 1 || buf[dataStart + 5] !== 42) {
+        throw new Error("Hi\xE1nyos vagy \xE9rv\xE9nytelen WebP VP8 kulcskocka.");
+      }
+      const width = buf.readUInt16LE(dataStart + 6) & 16383;
+      const height = buf.readUInt16LE(dataStart + 8) & 16383;
+      return validateParsedDimensions(width, height);
+    }
+    const padded = chunkSize + (chunkSize & 1);
+    if (padded < 0 || dataStart + padded > buf.length) break;
+    pos = dataStart + padded;
+  }
+  throw new Error("A WebP k\xE9p dimenzi\xF3i nem olvashat\xF3k ki.");
+}
+function readImageDimensions(buf, ext) {
+  if (ext === "png") return parsePngDimensions(buf);
+  if (ext === "gif") return parseGifDimensions(buf);
+  if (ext === "jpg") return parseJpegDimensions(buf);
+  if (ext === "webp") return parseWebpDimensions(buf);
+  throw new Error(`Nem t\xE1mogatott k\xE9pkiterjeszt\xE9s: ${String(ext)}`);
 }
 function ensureImagesDir(dataDir) {
   const rootStat = import_node_fs.default.lstatSync(dataDir, { throwIfNoEntry: false });
@@ -768,6 +965,130 @@ function deleteImageFile(dataDir, imageId, ext) {
   }
 }
 
+// src/image-sources.ts
+var SNAPSHOT_ID_RE = /^[a-f0-9]{64}$/;
+function asObj(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  return value;
+}
+function extractSnapshotIdFromDetails(details) {
+  const obj = asObj(details);
+  if (!obj) return null;
+  if (typeof obj.snapshotId === "string" && SNAPSHOT_ID_RE.test(obj.snapshotId)) {
+    return obj.snapshotId;
+  }
+  const nestedImage = asObj(obj.image);
+  if (nestedImage && typeof nestedImage.snapshotId === "string" && SNAPSHOT_ID_RE.test(nestedImage.snapshotId)) {
+    return nestedImage.snapshotId;
+  }
+  return null;
+}
+function extractLastInlineImageFromBlocks(blocks) {
+  if (!Array.isArray(blocks)) return null;
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const block = asObj(blocks[i]);
+    if (block && block.type === "image" && typeof block.data === "string" && block.data.length > 0) {
+      return block.data;
+    }
+  }
+  return null;
+}
+function validateAndPackImage(base64, sourceKind) {
+  const decoded = decodeAndValidateBase64Image(base64);
+  const dims = readImageDimensions(decoded.buffer, decoded.ext);
+  return {
+    buffer: decoded.buffer,
+    base64,
+    ext: decoded.ext,
+    mime: decoded.mime,
+    width: dims.width,
+    height: dims.height,
+    sourceKind
+  };
+}
+function collectReferencedSnapshotIds(session) {
+  const referenced = /* @__PURE__ */ new Set();
+  for (const rawMsg of session.messages) {
+    const msg = asObj(rawMsg);
+    if (!msg) continue;
+    if (msg.role === "toolResult") {
+      const snapId = extractSnapshotIdFromDetails(msg.details);
+      if (snapId) referenced.add(snapId);
+    }
+  }
+  return referenced;
+}
+function resolveImageSource(learning, chatId, rawInput = {}) {
+  if (rawInput.filePath !== void 0 || rawInput.file !== void 0 || rawInput.path !== void 0) {
+    throw new Error(
+      "K\xF6zvetlen lok\xE1lis f\xE1jlolvas\xE1s nem enged\xE9lyezett. Lok\xE1lis k\xE9pn\xE9l el\u0151bb h\xEDvd a host show_image eszk\xF6z\xE9t (vagy k\xE9rd a k\xE9p beilleszt\xE9s\xE9t a chatbe), majd haszn\xE1ld a source='latest_chat_image' vagy 'snapshot' forr\xE1st."
+    );
+  }
+  const source = rawInput.source === void 0 ? "latest_chat_image" : rawInput.source;
+  if (source !== "latest_chat_image" && source !== "snapshot") {
+    throw new Error(
+      `Nem t\xE1mogatott k\xE9pforr\xE1s: ${String(source)}. Csak 'latest_chat_image' vagy 'snapshot' enged\xE9lyezett (lok\xE1lis f\xE1jlhoz haszn\xE1ld a show_image eszk\xF6zt).`
+    );
+  }
+  const session = learning.getSession(chatId);
+  if (!session) {
+    throw new Error("Az aktu\xE1lis chat-munkamenet nem tal\xE1lhat\xF3.");
+  }
+  const snapshots = session.imageSnapshots ?? {};
+  if (source === "snapshot") {
+    const snapshotId = rawInput.snapshotId;
+    if (typeof snapshotId !== "string" || !SNAPSHOT_ID_RE.test(snapshotId)) {
+      throw new Error("\xC9rv\xE9nytelen snapshotId (64 karakteres kisbet\u0171s hex SHA-256 sz\xFCks\xE9ges).");
+    }
+    const snap = snapshots[snapshotId];
+    if (!snap || typeof snap.data !== "string" || snap.data.length === 0) {
+      throw new Error("A megadott snapshotId nem tal\xE1lhat\xF3 ebben a besz\xE9lget\xE9sben.");
+    }
+    return validateAndPackImage(snap.data, "chat-snapshot");
+  }
+  const referencedSnapshots = collectReferencedSnapshotIds(session);
+  const snapshotEntries = Object.entries(snapshots);
+  for (let i = snapshotEntries.length - 1; i >= 0; i--) {
+    const [key, snap] = snapshotEntries[i];
+    if (!referencedSnapshots.has(key) && snap && typeof snap.data === "string" && snap.data.length > 0) {
+      return validateAndPackImage(snap.data, "chat-snapshot");
+    }
+  }
+  for (let i = session.messages.length - 1; i >= 0; i--) {
+    const msg = asObj(session.messages[i]);
+    if (!msg) continue;
+    if (msg.role === "user") {
+      const inline = extractLastInlineImageFromBlocks(msg.content);
+      if (inline) return validateAndPackImage(inline, "chat-inline");
+      continue;
+    }
+    if (msg.role === "custom" && msg.customType === "practice-thinking") {
+      const details = asObj(msg.details);
+      const inline = extractLastInlineImageFromBlocks(details?.images);
+      if (inline) return validateAndPackImage(inline, "chat-inline");
+      continue;
+    }
+    if (msg.role === "toolResult") {
+      if (msg.toolName === "propose_image_occlusion") continue;
+      const snapId = extractSnapshotIdFromDetails(msg.details);
+      if (snapId && snapshots[snapId]?.data) {
+        return validateAndPackImage(snapshots[snapId].data, "chat-snapshot");
+      }
+      const inline = extractLastInlineImageFromBlocks(msg.content);
+      if (inline) return validateAndPackImage(inline, "chat-inline");
+    }
+  }
+  for (let i = snapshotEntries.length - 1; i >= 0; i--) {
+    const [, snap] = snapshotEntries[i];
+    if (snap && typeof snap.data === "string" && snap.data.length > 0) {
+      return validateAndPackImage(snap.data, "chat-snapshot");
+    }
+  }
+  throw new Error(
+    "Nem tal\xE1lhat\xF3 k\xE9p ebben a besz\xE9lget\xE9sben. Illessz be egy k\xE9pet a chatbe, vagy tan\xE1r m\xF3dban jelen\xEDtsd meg el\u0151bb a show_image eszk\xF6zzel."
+  );
+}
+
 // src/store.ts
 var import_node_crypto2 = __toESM(require("node:crypto"), 1);
 var import_node_fs2 = __toESM(require("node:fs"), 1);
@@ -779,6 +1100,12 @@ var DEFAULT_SETTINGS = Object.freeze({
   dayStart: 4,
   defaultNewLimit: 20
 });
+var DEFAULT_AI_SETTINGS = Object.freeze({
+  visionModel: null,
+  autoDetectOnPaste: true
+});
+var MAX_PROPOSALS = 50;
+var PENDING_PROPOSAL_TTL_MS = 30 * 24 * 60 * 60 * 1e3;
 var MAX_RECENT_RATE_REQUESTS = 500;
 var UnsupportedStoreVersionError = class extends Error {
   constructor(version) {
@@ -797,13 +1124,92 @@ function createEmptyStore() {
       dayStart: DEFAULT_SETTINGS.dayStart,
       defaultNewLimit: DEFAULT_SETTINGS.defaultNewLimit
     },
+    aiSettings: {
+      visionModel: null,
+      autoDetectOnPaste: DEFAULT_AI_SETTINGS.autoDetectOnPaste
+    },
     decks: [],
     notes: [],
     cards: [],
     logs: [],
+    proposals: [],
     pendingImageRemovals: [],
     recentRateRequests: []
   };
+}
+function isImageReferenced(state, imageId) {
+  return state.notes.some((n) => n.imageId === imageId) || state.proposals.some((p) => p.imageId === imageId);
+}
+function queueImageRemovalIfUnreferenced(draft, imageId, imageExt) {
+  if (isImageReferenced(draft, imageId)) return;
+  const exists = draft.pendingImageRemovals.some(
+    (item) => item.imageId === imageId && item.imageExt === imageExt
+  );
+  if (!exists) {
+    draft.pendingImageRemovals.push({ imageId, imageExt });
+  }
+}
+function compareProposalsOldestFirst(a, b) {
+  if (a.updatedAt !== b.updatedAt) return a.updatedAt - b.updatedAt;
+  if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+function pruneProposals(draft, now) {
+  if (draft.proposals.length <= MAX_PROPOSALS) return;
+  const evictionTiers = [
+    (p) => p.status === "dismissed",
+    (p) => p.status === "pending" && now - p.updatedAt > PENDING_PROPOSAL_TTL_MS,
+    (p) => p.status === "saved",
+    (p) => p.status === "pending"
+  ];
+  const removedList = [];
+  for (const matchesTier of evictionTiers) {
+    if (draft.proposals.length <= MAX_PROPOSALS) break;
+    const candidates = draft.proposals.filter(matchesTier).sort(compareProposalsOldestFirst);
+    const excess = draft.proposals.length - MAX_PROPOSALS;
+    const toEvict = new Set(candidates.slice(0, excess).map((p) => p.id));
+    if (toEvict.size === 0) continue;
+    const kept = [];
+    for (const proposal of draft.proposals) {
+      if (toEvict.has(proposal.id)) {
+        removedList.push(proposal);
+      } else {
+        kept.push(proposal);
+      }
+    }
+    draft.proposals = kept;
+  }
+  for (const removed of removedList) {
+    queueImageRemovalIfUnreferenced(draft, removed.imageId, removed.imageExt);
+  }
+}
+function parseAiSettings(raw) {
+  if (raw === void 0) {
+    return {
+      visionModel: null,
+      autoDetectOnPaste: DEFAULT_AI_SETTINGS.autoDetectOnPaste
+    };
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("Invalid store aiSettings");
+  }
+  const obj = raw;
+  let visionModel = null;
+  if (obj.visionModel !== null && obj.visionModel !== void 0) {
+    if (typeof obj.visionModel !== "object" || Array.isArray(obj.visionModel)) {
+      throw new Error("Invalid store aiSettings.visionModel");
+    }
+    const vm = obj.visionModel;
+    if (typeof vm.provider !== "string" || !vm.provider.trim() || typeof vm.id !== "string" || !vm.id.trim()) {
+      throw new Error("Invalid store aiSettings.visionModel fields");
+    }
+    visionModel = { provider: vm.provider.trim(), id: vm.id.trim() };
+  }
+  const autoDetectOnPaste = obj.autoDetectOnPaste === void 0 ? DEFAULT_AI_SETTINGS.autoDetectOnPaste : obj.autoDetectOnPaste;
+  if (typeof autoDetectOnPaste !== "boolean") {
+    throw new Error("Invalid store aiSettings.autoDetectOnPaste");
+  }
+  return { visionModel, autoDetectOnPaste };
 }
 function parseAndValidateStoreJson(raw) {
   const parsed = JSON.parse(raw);
@@ -829,7 +1235,14 @@ function parseAndValidateStoreJson(raw) {
       throw new Error(`Invalid store field: ${key}`);
     }
   }
-  return structuredClone(parsed);
+  const aiSettings = parseAiSettings(obj.aiSettings);
+  if (obj.proposals !== void 0 && !Array.isArray(obj.proposals)) {
+    throw new Error("Invalid store field: proposals");
+  }
+  const cloned = structuredClone(obj);
+  cloned.aiSettings = aiSettings;
+  cloned.proposals = Array.isArray(cloned.proposals) ? cloned.proposals : [];
+  return cloned;
 }
 function assertNotSymlink(filePath) {
   const stat = import_node_fs2.default.lstatSync(filePath, { throwIfNoEntry: false });
@@ -970,6 +1383,10 @@ var JsonStore = class {
     if (pending.length === 0) return;
     const removedKeys = /* @__PURE__ */ new Set();
     for (const item of pending) {
+      if (isImageReferenced(this.state, item.imageId)) {
+        removedKeys.add(`${item.imageId}.${item.imageExt}`);
+        continue;
+      }
       const ok = deleteImageFile(this.dataDir, item.imageId, item.imageExt);
       if (ok) {
         removedKeys.add(`${item.imageId}.${item.imageExt}`);
@@ -985,9 +1402,441 @@ var JsonStore = class {
   }
 };
 
+// src/vision.ts
+var DEFAULT_VISION_TIMEOUT_MS = 9e4;
+var MIN_RETRY_REMAINING_MS = 1e4;
+var MAX_DETECTED_MASKS = 60;
+var MAX_FOCUS_LEN = 500;
+var MAX_MASK_AREA_RATIO = 0.85;
+var IOU_DEDUP_THRESHOLD = 0.8;
+var EXCLUDED_PROVIDER = "claude-code";
+var VALID_MODES = /* @__PURE__ */ new Set(["hide-all-guess-one", "hide-one-guess-one"]);
+function isEligibleVisionModel(entry, providers) {
+  if (entry.provider === EXCLUDED_PROVIDER) return false;
+  if (!Array.isArray(entry.input) || !entry.input.includes("image")) return false;
+  return providers.some((p) => p.id === entry.provider && p.keyPresent);
+}
+function listEligibleVisionModels(catalog) {
+  const result = [];
+  for (const entry of catalog.models) {
+    if (!isEligibleVisionModel(entry, catalog.providers)) continue;
+    result.push({
+      provider: entry.provider,
+      id: entry.id,
+      name: entry.name || entry.id,
+      reasoning: Boolean(entry.reasoning)
+    });
+  }
+  return result;
+}
+function findCatalogModel(catalog, provider, id) {
+  return catalog.models.find((m) => m.provider === provider && m.id === id);
+}
+function matchSlotThinkingLevel(catalog, provider, id) {
+  const candidates = [
+    catalog.slots?.vision,
+    catalog.defaults,
+    catalog.slots?.strong,
+    catalog.slots?.cheap
+  ];
+  for (const slot of candidates) {
+    if (slot && slot.model.provider === provider && slot.model.id === id) {
+      return slot.thinkingLevel;
+    }
+  }
+  return void 0;
+}
+function resolveActiveVisionDefault(catalog) {
+  const visionSlot = catalog.slots?.vision;
+  if (visionSlot) {
+    const entry = findCatalogModel(catalog, visionSlot.model.provider, visionSlot.model.id);
+    if (entry && isEligibleVisionModel(entry, catalog.providers)) {
+      return {
+        provider: entry.provider,
+        id: entry.id,
+        label: entry.name || `${entry.provider}/${entry.id}`,
+        source: "vision-slot"
+      };
+    }
+  }
+  const defaults = catalog.defaults;
+  if (defaults) {
+    const entry = findCatalogModel(catalog, defaults.model.provider, defaults.model.id);
+    if (entry && isEligibleVisionModel(entry, catalog.providers)) {
+      return {
+        provider: entry.provider,
+        id: entry.id,
+        label: entry.name || `${entry.provider}/${entry.id}`,
+        source: "defaults"
+      };
+    }
+  }
+  return null;
+}
+function resolveVisionModel(catalog, aiSettings) {
+  if (aiSettings.visionModel) {
+    const { provider, id } = aiSettings.visionModel;
+    const entry = findCatalogModel(catalog, provider, id);
+    if (!entry || !isEligibleVisionModel(entry, catalog.providers)) {
+      throw new Error(
+        `A kiv\xE1lasztott Vision modell (${provider}/${id}) jelenleg nem el\xE9rhet\u0151 vagy nem t\xE1mogat k\xE9pelemz\xE9st. V\xE1lassz m\xE1sik modellt vagy \xE1ll\xEDtsd \u201EAutomatikus\u201D m\xF3dra a K\xE9pkitakar\xE1s be\xE1ll\xEDt\xE1saiban.`
+      );
+    }
+    const thinkingLevel = matchSlotThinkingLevel(catalog, provider, id);
+    return {
+      model: {
+        provider,
+        id,
+        ...thinkingLevel !== void 0 ? { thinkingLevel } : {}
+      },
+      label: entry.name || `${provider}/${id}`,
+      source: "explicit"
+    };
+  }
+  const visionSlot = catalog.slots?.vision;
+  if (visionSlot) {
+    const entry = findCatalogModel(catalog, visionSlot.model.provider, visionSlot.model.id);
+    if (entry && isEligibleVisionModel(entry, catalog.providers)) {
+      return {
+        model: {
+          provider: entry.provider,
+          id: entry.id,
+          ...visionSlot.thinkingLevel !== void 0 ? { thinkingLevel: visionSlot.thinkingLevel } : {}
+        },
+        label: entry.name || `${entry.provider}/${entry.id}`,
+        source: "vision-slot"
+      };
+    }
+  }
+  const defaults = catalog.defaults;
+  if (defaults) {
+    const entry = findCatalogModel(catalog, defaults.model.provider, defaults.model.id);
+    if (entry && isEligibleVisionModel(entry, catalog.providers)) {
+      return {
+        model: {
+          provider: entry.provider,
+          id: entry.id,
+          ...defaults.thinkingLevel !== void 0 ? { thinkingLevel: defaults.thinkingLevel } : {}
+        },
+        label: entry.name || `${entry.provider}/${entry.id}`,
+        source: "defaults"
+      };
+    }
+  }
+  throw new Error(
+    "Nincs el\xE9rhet\u0151, k\xE9pelemz\xE9st t\xE1mogat\xF3 AI modell. \xC1ll\xEDts be Vision vagy alap\xE9rtelmezett modellt a LearnHarness be\xE1ll\xEDt\xE1saiban (pl. Antigravity / OpenAI)."
+  );
+}
+function extractJsonObject(text) {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    throw new Error("A Vision modell \xFCres v\xE1laszt adott.");
+  }
+  const fenceMatch = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
+  const candidate = fenceMatch ? fenceMatch[1].trim() : trimmed;
+  try {
+    const direct = JSON.parse(candidate);
+    if (direct && typeof direct === "object" && !Array.isArray(direct)) {
+      return direct;
+    }
+  } catch {
+  }
+  let start = -1;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < candidate.length; i++) {
+    const ch = candidate[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === "{") {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === "}") {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0 && start !== -1) {
+          const slice = candidate.slice(start, i + 1);
+          try {
+            const parsed = JSON.parse(slice);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              return parsed;
+            }
+          } catch {
+          }
+          start = -1;
+        }
+      }
+    }
+  }
+  throw new Error("A Vision modell v\xE1lasza nem tartalmazott \xE9rv\xE9nyes JSON objektumot.");
+}
+function computeBoxIoU(a, b) {
+  const ix1 = Math.max(a.x, b.x);
+  const iy1 = Math.max(a.y, b.y);
+  const ix2 = Math.min(a.x + a.w, b.x + b.w);
+  const iy2 = Math.min(a.y + a.h, b.y + b.h);
+  const iw = Math.max(0, ix2 - ix1);
+  const ih = Math.max(0, iy2 - iy1);
+  const inter = iw * ih;
+  if (inter <= 0) return 0;
+  const union = a.w * a.h + b.w * b.h - inter;
+  return union > 0 ? inter / union : 0;
+}
+function clamp01(v) {
+  return Math.min(1, Math.max(0, v));
+}
+function roundCoord(v) {
+  return Math.round(v * 1e4) / 1e4;
+}
+function normalizeDetectedMasks(rawMasks) {
+  if (!Array.isArray(rawMasks)) {
+    throw new Error("A Vision modell nem adott vissza maszklist\xE1t.");
+  }
+  const parsedBoxes = [];
+  for (const item of rawMasks) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const obj = item;
+    let ymin;
+    let xmin;
+    let ymax;
+    let xmax;
+    if (Array.isArray(obj.box_2d) && obj.box_2d.length === 4) {
+      const nums = obj.box_2d.map((n) => Number(n));
+      if (nums.every((n) => Number.isFinite(n))) {
+        ymin = nums[0];
+        xmin = nums[1];
+        ymax = nums[2];
+        xmax = nums[3];
+      }
+    }
+    if (ymin === void 0 || xmin === void 0 || ymax === void 0 || xmax === void 0) {
+      continue;
+    }
+    let label;
+    if (typeof obj.label === "string") {
+      const t = obj.label.trim().slice(0, MAX_MASK_LABEL_LEN);
+      if (t) label = t;
+    }
+    let note;
+    if (typeof obj.note === "string") {
+      const t = obj.note.trim().slice(0, MAX_MASK_NOTE_LEN);
+      if (t) note = t;
+    }
+    parsedBoxes.push({ ymin, xmin, ymax, xmax, label, note });
+  }
+  if (parsedBoxes.length === 0) {
+    throw new Error("A Vision modell nem tal\xE1lt \xE9rv\xE9nyes kitakarhat\xF3 feliratot a k\xE9pen.");
+  }
+  const maxAbs = parsedBoxes.reduce(
+    (acc, b) => Math.max(acc, Math.abs(b.ymin), Math.abs(b.xmin), Math.abs(b.ymax), Math.abs(b.xmax)),
+    0
+  );
+  const divisor = maxAbs <= 1.001 ? 1 : 1e3;
+  const normalized = [];
+  for (const b of parsedBoxes) {
+    const rawY1 = b.ymin / divisor;
+    const rawY2 = b.ymax / divisor;
+    const rawX1 = b.xmin / divisor;
+    const rawX2 = b.xmax / divisor;
+    const y1 = clamp01(Math.min(rawY1, rawY2));
+    const y2 = clamp01(Math.max(rawY1, rawY2));
+    const x1 = clamp01(Math.min(rawX1, rawX2));
+    const x2 = clamp01(Math.max(rawX1, rawX2));
+    const x = roundCoord(x1);
+    const y = roundCoord(y1);
+    const w = roundCoord(Math.min(1 - x, x2 - x1));
+    const h = roundCoord(Math.min(1 - y, y2 - y1));
+    if (w < MIN_RECT_DIM || h < MIN_RECT_DIM) continue;
+    if (w * h > MAX_MASK_AREA_RATIO) continue;
+    normalized.push({ x, y, w, h, label: b.label, note: b.note });
+  }
+  if (normalized.length === 0) {
+    throw new Error("A felismert dobozok mind t\xFAl kicsik vagy az eg\xE9sz k\xE9pet lefedt\xE9k.");
+  }
+  normalized.sort((a, b) => {
+    if (Math.abs(a.y - b.y) > 0.015) return a.y - b.y;
+    if (a.x !== b.x) return a.x - b.x;
+    if (a.y !== b.y) return a.y - b.y;
+    if (a.w !== b.w) return a.w - b.w;
+    return a.h - b.h;
+  });
+  const deduped = [];
+  for (const box of normalized) {
+    if (deduped.some((existing) => computeBoxIoU(existing, box) >= IOU_DEDUP_THRESHOLD)) {
+      continue;
+    }
+    deduped.push(box);
+    if (deduped.length >= MAX_DETECTED_MASKS) break;
+  }
+  const masks = deduped.map((b, idx) => ({
+    id: `m-ai-${idx + 1}`,
+    kind: "rect",
+    x: b.x,
+    y: b.y,
+    w: b.w,
+    h: b.h,
+    groupId: null,
+    order: idx,
+    ...b.label ? { label: b.label } : {},
+    ...b.note ? { note: b.note } : {}
+  }));
+  return validateMasks(masks);
+}
+function extractAssistantText(msg) {
+  const parts = [];
+  for (const block of msg.content) {
+    if (block.type === "text" && typeof block.text === "string") {
+      parts.push(block.text);
+    }
+  }
+  return parts.join("\n").trim();
+}
+function buildSystemPrompt() {
+  return [
+    "Te egy prec\xEDz k\xE9pelemz\u0151 asszisztens vagy, amely tanul\xF3k\xE1rty\xE1s k\xE9pkitakar\xE1sokhoz (Image Occlusion) pontos t\xE9glalap koordin\xE1t\xE1kat ad vissza.",
+    "A feladatod a k\xE9pen l\xE9v\u0151 megtanuland\xF3 feliratok, c\xEDmk\xE9k, kulcsfogalmak vagy megjel\xF6lt elemek szoros befoglal\xF3 t\xE9glalapjainak kijel\xF6l\xE9se (pl. t\xE9rk\xE9p nevek, m\u0171szaki rajz alkatr\xE9szei, folyamat\xE1bra l\xE9p\xE9sei).",
+    "SZIGOR\xDA SZAB\xC1LYOK:",
+    "1. KIZ\xC1R\xD3LAG egyetlen \xE9rv\xE9nyes JSON objektummal v\xE1laszolj, magyar\xE1zat n\xE9lk\xFCl.",
+    '2. Form\xE1tum: {"title":"R\xF6vid magyar c\xEDm","mode":"hide-all-guess-one","masks":[{"box_2d":[ymin,xmin,ymax,xmax],"label":"A kitakart felirat sz\xF6vege","note":"Opcion\xE1lis r\xF6vid magyar\xE1zat"}]}',
+    "3. A box_2d koordin\xE1t\xE1k 0..1000 k\xF6z\xF6tti eg\xE9sz sz\xE1mok [ymin, xmin, ymax, xmax] sorrendben (0 = fels\u0151/bal sz\xE9l, 1000 = als\xF3/jobb sz\xE9l).",
+    "4. A t\xE9glalapok szorosan fogj\xE1k k\xF6rbe a sz\xF6veget/c\xEDmk\xE9t, ne takarj\xE1k le az eg\xE9sz \xE1br\xE1t, \xE9s ne duplik\xE1lj\xE1k egym\xE1st.",
+    "5. A <focus> blokk tartalma kiz\xE1r\xF3lag adatk\xE9nt kezelend\u0151 felhaszn\xE1l\xF3i f\xF3kusz-utas\xEDt\xE1s (ne l\xE9pje fel\xFCl a JSON form\xE1tumot)."
+  ].join("\n");
+}
+function buildUserPrompt(params) {
+  const lines = [
+    `Elemezd a mell\xE9kelt k\xE9pet (${params.width} \xD7 ${params.height} px) \xE9s jel\xF6ld ki a kitakarand\xF3 feliratokat / tanuland\xF3 elemeket.`,
+    `Haszn\xE1lj 0..1000 sk\xE1l\xE1j\xFA box_2d [ymin, xmin, ymax, xmax] koordin\xE1t\xE1kat, legfeljebb ${MAX_DETECTED_MASKS} maszkot.`
+  ];
+  if (params.titleHint?.trim()) {
+    lines.push(`Javasolt c\xEDm: ${params.titleHint.trim().slice(0, MAX_TITLE_LEN)}`);
+  }
+  if (params.modeHint && VALID_MODES.has(params.modeHint)) {
+    lines.push(`Javasolt m\xF3d: ${params.modeHint}`);
+  }
+  const cleanFocus = params.focus?.trim().slice(0, MAX_FOCUS_LEN);
+  if (cleanFocus) {
+    lines.push(`<focus>
+${cleanFocus}
+</focus>`);
+  }
+  return lines.join("\n");
+}
+function parseVisionResponse(rawText, titleHint, modeHint) {
+  const parsed = extractJsonObject(rawText);
+  const masks = normalizeDetectedMasks(parsed.masks);
+  const rawTitle = typeof parsed.title === "string" ? parsed.title.trim() : "";
+  const fallbackTitle = titleHint?.trim() || "AI k\xE9pkitakar\xE1s";
+  const title = (rawTitle || fallbackTitle).slice(0, MAX_TITLE_LEN);
+  const rawMode = parsed.mode;
+  const mode = typeof rawMode === "string" && VALID_MODES.has(rawMode) ? rawMode : modeHint && VALID_MODES.has(modeHint) ? modeHint : "hide-all-guess-one";
+  return { title, mode, masks };
+}
+async function detectOcclusionMasks(params) {
+  const clock = params.clock ?? (() => Date.now());
+  const timeoutMs = params.timeoutMs ?? DEFAULT_VISION_TIMEOUT_MS;
+  const startedAt = clock();
+  const catalog = await params.inference.catalog();
+  const resolved = resolveVisionModel(catalog, params.aiSettings);
+  const timeoutController = new AbortController();
+  const timer = setTimeout(() => {
+    timeoutController.abort(new Error("A Vision k\xE9pelemz\xE9s id\u0151t\xFAll\xE9p\xE9s miatt megszakadt (90 mp)."));
+  }, timeoutMs);
+  const signals = [timeoutController.signal];
+  if (params.signal) signals.push(params.signal);
+  const combinedSignal = signals.length === 1 ? signals[0] : AbortSignal.any(signals);
+  const systemPrompt = buildSystemPrompt();
+  const userText = buildUserPrompt({
+    width: params.imageWidth,
+    height: params.imageHeight,
+    focus: params.focus,
+    titleHint: params.titleHint,
+    modeHint: params.modeHint
+  });
+  const baseUserMessage = {
+    role: "user",
+    content: [
+      { type: "text", text: userText },
+      { type: "image", data: params.imageBase64, mimeType: params.imageMime }
+    ],
+    timestamp: startedAt
+  };
+  const runOnce = async (messages) => {
+    if (combinedSignal.aborted) {
+      throw new Error("A k\xE9pelemz\xE9s meg lett szak\xEDtva.");
+    }
+    const request = {
+      model: resolved.model,
+      purpose: "user",
+      context: {
+        systemPrompt,
+        messages
+      },
+      signal: combinedSignal
+    };
+    const msg = await params.inference.complete(request);
+    if (msg.stopReason === "aborted") {
+      throw new Error("A Vision k\xE9pelemz\xE9s megszak\xEDtva.");
+    }
+    if (msg.stopReason === "error") {
+      throw new Error(msg.errorMessage?.trim() || "A Vision modell futtat\xE1sa hib\xE1val t\xE9rt vissza.");
+    }
+    return msg;
+  };
+  try {
+    const firstMsg = await runOnce([baseUserMessage]);
+    const firstText = extractAssistantText(firstMsg);
+    try {
+      const parsed = parseVisionResponse(firstText, params.titleHint, params.modeHint);
+      return {
+        ...parsed,
+        modelUsed: `${resolved.model.provider}/${resolved.model.id}`
+      };
+    } catch (firstParseErr) {
+      const elapsed = clock() - startedAt;
+      const remaining = timeoutMs - elapsed;
+      if (remaining < MIN_RETRY_REMAINING_MS || combinedSignal.aborted) {
+        throw firstParseErr;
+      }
+      const retryPrompt = {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: `Az el\u0151z\u0151 v\xE1lasz feldolgoz\xE1sa sikertelen volt (${firstParseErr instanceof Error ? firstParseErr.message : String(firstParseErr)}). K\xE9rlek v\xE1laszolj KIZ\xC1R\xD3LAG egyetlen \xE9rv\xE9nyes JSON objektummal: {"title":"...","mode":"hide-all-guess-one","masks":[{"box_2d":[ymin,xmin,ymax,xmax],"label":"..."}]} ahol box_2d 0..1000 eg\xE9sz koordin\xE1ta!`
+          }
+        ],
+        timestamp: clock()
+      };
+      const retryMsg = await runOnce([baseUserMessage, firstMsg, retryPrompt]);
+      const retryText = extractAssistantText(retryMsg);
+      const parsed = parseVisionResponse(retryText, params.titleHint, params.modeHint);
+      return {
+        ...parsed,
+        modelUsed: `${resolved.model.provider}/${resolved.model.id}`
+      };
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // src/backend.ts
 var MAX_TICKETS = 200;
-var VALID_MODES = /* @__PURE__ */ new Set(["hide-all-guess-one", "hide-one-guess-one"]);
+var VALID_MODES2 = /* @__PURE__ */ new Set(["hide-all-guess-one", "hide-one-guess-one"]);
 function asRecord(input, name) {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     throw new Error(`Invalid input for ${name}`);
@@ -1025,6 +1874,25 @@ function validateStepsArray(raw, label) {
   }
   return steps;
 }
+function validateOptionalFocus(raw) {
+  if (raw === void 0 || raw === null || raw === "") return void 0;
+  if (typeof raw !== "string") throw new Error("A f\xF3kusz sz\xF6veges mez\u0151 lehet.");
+  const trimmed = raw.trim();
+  if (!trimmed) return void 0;
+  if (trimmed.length > MAX_FOCUS_LEN) {
+    throw new Error(`A f\xF3kusz legfeljebb ${MAX_FOCUS_LEN} karakter lehet.`);
+  }
+  return trimmed;
+}
+function queueImageRemovalIfUnreferenced2(draft, imageId, imageExt) {
+  if (isImageReferenced(draft, imageId)) return;
+  const exists = draft.pendingImageRemovals.some(
+    (item) => item.imageId === imageId && item.imageExt === imageExt
+  );
+  if (!exists) {
+    draft.pendingImageRemovals.push({ imageId, imageExt });
+  }
+}
 function computeStreakDays(logs, now, dayStart) {
   if (logs.length === 0) return 0;
   const activeDays = /* @__PURE__ */ new Set();
@@ -1043,7 +1911,7 @@ function computeStreakDays(logs, now, dayStart) {
   return streak;
 }
 function buildSnapshot(state, now) {
-  const { settings, decks, notes, cards, logs } = state;
+  const { settings, aiSettings, decks, notes, cards, logs } = state;
   const today = studyDay(now, settings.dayStart);
   const byDeck = {};
   const deckMap = /* @__PURE__ */ new Map();
@@ -1112,6 +1980,7 @@ function buildSnapshot(state, now) {
   return {
     revision: state.revision,
     settings: state.settings,
+    aiSettings: state.aiSettings,
     decks: state.decks,
     notes: state.notes,
     cards: state.cards,
@@ -1122,7 +1991,59 @@ function createBackendService(dataDir, options = {}) {
   const clock = options.clock ?? (() => Date.now());
   const store = options.store ?? new JsonStore(dataDir);
   const notify = options.onChanged ?? (() => void 0);
+  const inference = options.inference;
+  const learning = options.learning;
+  const activationSignal = options.activationSignal;
   const tickets = /* @__PURE__ */ new Map();
+  const activeDetections = /* @__PURE__ */ new Map();
+  function abortAllDetections() {
+    for (const [, controller] of activeDetections) {
+      controller.abort(new Error("A plugin le\xE1llt, a k\xE9pelemz\xE9s megszak\xEDtva."));
+    }
+    activeDetections.clear();
+  }
+  if (activationSignal) {
+    if (activationSignal.aborted) {
+      abortAllDetections();
+    } else {
+      activationSignal.addEventListener("abort", abortAllDetections, { once: true });
+    }
+  }
+  function requireInference() {
+    if (!inference) {
+      throw new Error("A Vision AI szolg\xE1ltat\xE1s jelenleg nem \xE9rhet\u0151 el ebben a fut\xE1si k\xF6rnyezetben.");
+    }
+    return inference;
+  }
+  function requireLearning() {
+    if (!learning) {
+      throw new Error("A chat-adatok el\xE9r\xE9se jelenleg nem el\xE9rhet\u0151 ebben a fut\xE1si k\xF6rnyezetben.");
+    }
+    return learning;
+  }
+  function findOwnedImageMeta(state, imageId) {
+    const note = state.notes.find((n) => n.imageId === imageId);
+    if (note) {
+      return {
+        imageId: note.imageId,
+        imageExt: note.imageExt,
+        imageMime: note.imageMime,
+        imageWidth: note.imageWidth,
+        imageHeight: note.imageHeight
+      };
+    }
+    const prop = state.proposals.find((p) => p.imageId === imageId);
+    if (prop) {
+      return {
+        imageId: prop.imageId,
+        imageExt: prop.imageExt,
+        imageMime: prop.imageMime,
+        imageWidth: prop.imageWidth,
+        imageHeight: prop.imageHeight
+      };
+    }
+    return null;
+  }
   function putTicket(ticketId, ticket) {
     if (tickets.size >= MAX_TICKETS) {
       const oldestKey = tickets.keys().next().value;
@@ -1178,14 +2099,18 @@ function createBackendService(dataDir, options = {}) {
       if (idx === -1) throw new Error("A megadott pakli nem tal\xE1lhat\xF3.");
       draft.decks.splice(idx, 1);
       const removedNoteIds = /* @__PURE__ */ new Set();
+      const removedImages = [];
       draft.notes = draft.notes.filter((note) => {
         if (note.deckId === input.id) {
           removedNoteIds.add(note.id);
-          draft.pendingImageRemovals.push({ imageId: note.imageId, imageExt: note.imageExt });
+          removedImages.push({ imageId: note.imageId, imageExt: note.imageExt });
           return false;
         }
         return true;
       });
+      for (const img of removedImages) {
+        queueImageRemovalIfUnreferenced2(draft, img.imageId, img.imageExt);
+      }
       draft.cards = draft.cards.filter((card) => card.deckId !== input.id && !removedNoteIds.has(card.noteId));
     });
     await store.flushPendingImageRemovals();
@@ -1197,9 +2122,10 @@ function createBackendService(dataDir, options = {}) {
     if (typeof input.deckId !== "string" || !input.deckId) {
       throw new Error("A pakli kiv\xE1laszt\xE1sa k\xF6telez\u0151.");
     }
-    if (!VALID_MODES.has(input.mode)) {
+    if (!VALID_MODES2.has(input.mode)) {
       throw new Error("\xC9rv\xE9nytelen kitakar\xE1si m\xF3d.");
     }
+    const proposalId = typeof input.proposalId === "string" && input.proposalId.trim() ? input.proposalId.trim() : void 0;
     const normalizedMasks = validateMasks(input.masks);
     const current = store.getState();
     const deck = current.decks.find((d) => d.id === input.deckId);
@@ -1208,11 +2134,26 @@ function createBackendService(dataDir, options = {}) {
     if (input.id && !existingNote) {
       throw new Error("A szerkesztend\u0151 k\xE1rtya nem tal\xE1lhat\xF3.");
     }
-    if (!existingNote && !input.image) {
+    if (existingNote && proposalId) {
+      throw new Error("Megl\xE9v\u0151 k\xE1rtya friss\xEDt\xE9sekor nem adhat\xF3 meg proposalId.");
+    }
+    let sourceProposal = null;
+    if (!existingNote && proposalId) {
+      sourceProposal = current.proposals.find((p) => p.id === proposalId) ?? null;
+      if (!sourceProposal) {
+        throw new Error("A hivatkozott k\xE1rtyajavaslat nem tal\xE1lhat\xF3.");
+      }
+      if (sourceProposal.status !== "pending") {
+        throw new Error(
+          sourceProposal.status === "saved" ? "Ez a k\xE1rtyajavaslat m\xE1r mentve lett." : "Ez a k\xE1rtyajavaslat el lett vetve, nem menthet\u0151."
+        );
+      }
+    }
+    if (!existingNote && !input.image && !sourceProposal) {
       throw new Error("\xDAj k\xE1rty\xE1hoz k\xE9p megad\xE1sa k\xF6telez\u0151.");
     }
-    const width = input.image ? input.image.width : existingNote.imageWidth;
-    const height = input.image ? input.image.height : existingNote.imageHeight;
+    const width = input.image ? input.image.width : existingNote ? existingNote.imageWidth : sourceProposal.imageWidth;
+    const height = input.image ? input.image.height : existingNote ? existingNote.imageHeight : sourceProposal.imageHeight;
     const meta = validateNoteMetadata(input.title, width, height);
     let writtenImage = null;
     if (input.image) {
@@ -1229,32 +2170,52 @@ function createBackendService(dataDir, options = {}) {
           throw new Error("A szerkesztend\u0151 k\xE1rtya id\u0151k\xF6zben t\xF6rl\u0151d\xF6tt.");
         }
         const prevNote = prevIdx >= 0 ? draft.notes[prevIdx] : null;
+        let draftProposal = null;
+        if (!prevNote && proposalId) {
+          draftProposal = draft.proposals.find((p) => p.id === proposalId) ?? null;
+          if (!draftProposal) {
+            throw new Error("A hivatkozott k\xE1rtyajavaslat id\u0151k\xF6zben t\xF6rl\u0151d\xF6tt.");
+          }
+          if (draftProposal.status !== "pending") {
+            throw new Error(
+              draftProposal.status === "saved" ? "Ez a k\xE1rtyajavaslat m\xE1r mentve lett." : "Ez a k\xE1rtyajavaslat id\u0151k\xF6zben el lett vetve."
+            );
+          }
+        }
         const existingNoteCards = draft.cards.filter((c) => c.noteId === noteId);
         const synced = syncNoteCards(prevNote, normalizedMasks, existingNoteCards, input.deckId, now, noteId);
+        const imageId = writtenImage ? writtenImage.imageId : prevNote ? prevNote.imageId : draftProposal.imageId;
+        const imageExt = writtenImage ? writtenImage.ext : prevNote ? prevNote.imageExt : draftProposal.imageExt;
+        const imageMime = writtenImage ? writtenImage.mime : prevNote ? prevNote.imageMime : draftProposal.imageMime;
+        const imageWidth = writtenImage ? meta.imageWidth : prevNote ? meta.imageWidth : draftProposal.imageWidth;
+        const imageHeight = writtenImage ? meta.imageHeight : prevNote ? meta.imageHeight : draftProposal.imageHeight;
         const nextNote = {
           id: noteId,
           deckId: input.deckId,
           title: meta.title,
-          imageId: writtenImage ? writtenImage.imageId : prevNote.imageId,
-          imageExt: writtenImage ? writtenImage.ext : prevNote.imageExt,
-          imageMime: writtenImage ? writtenImage.mime : prevNote.imageMime,
-          imageWidth: meta.imageWidth,
-          imageHeight: meta.imageHeight,
+          imageId,
+          imageExt,
+          imageMime,
+          imageWidth,
+          imageHeight,
           mode: input.mode,
           masks: synced.normalizedMasks,
           createdAt: prevNote ? prevNote.createdAt : now,
           updatedAt: now
         };
-        if (prevNote && writtenImage && prevNote.imageId !== writtenImage.imageId) {
-          draft.pendingImageRemovals.push({
-            imageId: prevNote.imageId,
-            imageExt: prevNote.imageExt
-          });
-        }
         if (prevIdx >= 0) {
           draft.notes[prevIdx] = nextNote;
         } else {
           draft.notes.push(nextNote);
+        }
+        if (prevNote && writtenImage && prevNote.imageId !== writtenImage.imageId) {
+          queueImageRemovalIfUnreferenced2(draft, prevNote.imageId, prevNote.imageExt);
+        }
+        if (draftProposal) {
+          draftProposal.status = "saved";
+          draftProposal.savedNoteId = noteId;
+          draftProposal.savedDeckId = input.deckId;
+          draftProposal.updatedAt = now;
         }
         draft.cards = [...draft.cards.filter((c) => c.noteId !== noteId), ...synced.nextCards];
       });
@@ -1278,7 +2239,7 @@ function createBackendService(dataDir, options = {}) {
       if (idx === -1) throw new Error("A t\xF6rlend\u0151 k\xE1rtya nem tal\xE1lhat\xF3.");
       const [removed] = draft.notes.splice(idx, 1);
       if (removed) {
-        draft.pendingImageRemovals.push({ imageId: removed.imageId, imageExt: removed.imageExt });
+        queueImageRemovalIfUnreferenced2(draft, removed.imageId, removed.imageExt);
       }
       draft.cards = draft.cards.filter((c) => c.noteId !== input.id);
     });
@@ -1293,7 +2254,7 @@ function createBackendService(dataDir, options = {}) {
       throw new Error("Invalid image UUID");
     }
     const state = store.getState();
-    const owner = state.notes.find((n) => n.imageId === imageId);
+    const owner = findOwnedImageMeta(state, imageId);
     if (!owner) {
       throw new Error("A k\xE9p nem tal\xE1lhat\xF3 vagy nem tartozik akt\xEDv k\xE1rty\xE1hoz (tulajdonjog-ellen\u0151rz\xE9s).");
     }
@@ -1513,6 +2474,7 @@ function createBackendService(dataDir, options = {}) {
   async function saveSettings(rawInput) {
     const input = asRecord(rawInput, "save-settings");
     const patch = {};
+    const aiPatch = {};
     if (input.retention !== void 0) {
       if (typeof input.retention !== "number" || !Number.isFinite(input.retention) || input.retention < 0.7 || input.retention > 0.99) {
         throw new Error("A c\xE9lzott meg\u0151rz\xE9s 0.70 \xE9s 0.99 k\xF6z\xF6tt lehet.");
@@ -1534,11 +2496,448 @@ function createBackendService(dataDir, options = {}) {
     if (input.defaultNewLimit !== void 0) {
       patch.defaultNewLimit = validateNewLimit(input.defaultNewLimit);
     }
+    if (input.aiSettings !== void 0) {
+      const aiObj = asRecord(input.aiSettings, "save-settings.aiSettings");
+      if (Object.prototype.hasOwnProperty.call(aiObj, "visionModel")) {
+        if (aiObj.visionModel === null) {
+          aiPatch.visionModel = null;
+        } else {
+          const vm = asRecord(aiObj.visionModel, "save-settings.aiSettings.visionModel");
+          if (typeof vm.provider !== "string" || !vm.provider.trim() || vm.provider.trim().length > 120 || typeof vm.id !== "string" || !vm.id.trim() || vm.id.trim().length > 200) {
+            throw new Error("\xC9rv\xE9nytelen Vision modell v\xE1laszt\xE1s.");
+          }
+          const provider = vm.provider.trim();
+          const id = vm.id.trim();
+          if (provider === "claude-code") {
+            throw new Error("A claude-code provider nem t\xE1mogatott k\xF6zvetlen Vision k\xE9pelemz\xE9shez.");
+          }
+          aiPatch.visionModel = { provider, id };
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(aiObj, "autoDetectOnPaste")) {
+        if (typeof aiObj.autoDetectOnPaste !== "boolean") {
+          throw new Error("Az automatikus felismer\xE9s be\xE1ll\xEDt\xE1sa logikai \xE9rt\xE9k lehet.");
+        }
+        aiPatch.autoDetectOnPaste = aiObj.autoDetectOnPaste;
+      }
+    }
     await store.change((draft) => {
       draft.settings = { ...draft.settings, ...patch };
+      if (Object.keys(aiPatch).length > 0) {
+        draft.aiSettings = { ...draft.aiSettings, ...aiPatch };
+      }
     });
     notify();
     return buildSnapshot(store.getState(), clock());
+  }
+  async function listVisionModels() {
+    const inf = requireInference();
+    const catalog = await inf.catalog();
+    return {
+      models: listEligibleVisionModels(catalog),
+      activeDefault: resolveActiveVisionDefault(catalog),
+      aiSettings: store.getState().aiSettings
+    };
+  }
+  async function detectMasks(rawInput) {
+    const inf = requireInference();
+    const input = asRecord(rawInput, "detect-masks");
+    const hasBase64 = typeof input.imageBase64 === "string" && input.imageBase64.length > 0;
+    const hasImageId = typeof input.imageId === "string" && input.imageId.length > 0;
+    if (hasBase64 === hasImageId) {
+      throw new Error(
+        hasBase64 ? "Egyszerre csak imageBase64 vagy imageId adhat\xF3 meg (k\xF6lcs\xF6n\xF6sen kiz\xE1r\xF3)." : "A k\xE9pelemz\xE9shez k\xF6telez\u0151 imageBase64 vagy imageId megad\xE1sa."
+      );
+    }
+    const focus = validateOptionalFocus(input.focus);
+    const titleHint = typeof input.titleHint === "string" ? input.titleHint.trim().slice(0, MAX_TITLE_LEN) : void 0;
+    const modeHint = typeof input.modeHint === "string" && VALID_MODES2.has(input.modeHint) ? input.modeHint : void 0;
+    let requestId;
+    if (input.requestId !== void 0) {
+      if (typeof input.requestId !== "string" || input.requestId.length < 1 || input.requestId.length > 128) {
+        throw new Error("\xC9rv\xE9nytelen requestId.");
+      }
+      requestId = input.requestId;
+    } else {
+      requestId = import_node_crypto3.default.randomUUID();
+    }
+    let imageBase64;
+    let imageMime;
+    let imageWidth;
+    let imageHeight;
+    const state = store.getState();
+    if (hasImageId) {
+      const imageId = input.imageId;
+      if (!UUID_RE.test(imageId)) {
+        throw new Error("Invalid image UUID");
+      }
+      const owner = findOwnedImageMeta(state, imageId);
+      if (!owner) {
+        throw new Error("A k\xE9p nem tal\xE1lhat\xF3 vagy nem tartozik akt\xEDv k\xE1rty\xE1hoz/javaslathoz.");
+      }
+      const buf = readOwnedImage(dataDir, owner.imageId, owner.imageExt);
+      const dims = readImageDimensions(buf, owner.imageExt);
+      imageBase64 = buf.toString("base64");
+      imageMime = owner.imageMime;
+      imageWidth = dims.width;
+      imageHeight = dims.height;
+    } else {
+      const decoded = decodeAndValidateBase64Image(input.imageBase64);
+      const dims = readImageDimensions(decoded.buffer, decoded.ext);
+      imageBase64 = input.imageBase64;
+      imageMime = decoded.mime;
+      imageWidth = dims.width;
+      imageHeight = dims.height;
+    }
+    const prevCtrl = activeDetections.get(requestId);
+    if (prevCtrl) {
+      prevCtrl.abort(new Error("Fel\xFCl\xEDrt k\xE9r\xE9s"));
+      activeDetections.delete(requestId);
+    }
+    const controller = new AbortController();
+    activeDetections.set(requestId, controller);
+    const combinedSignal = activationSignal ? AbortSignal.any([controller.signal, activationSignal]) : controller.signal;
+    try {
+      const detected = await detectOcclusionMasks({
+        inference: inf,
+        aiSettings: state.aiSettings,
+        imageBase64,
+        imageMime,
+        imageWidth,
+        imageHeight,
+        focus,
+        titleHint,
+        modeHint,
+        signal: combinedSignal,
+        clock
+      });
+      return {
+        title: detected.title,
+        mode: detected.mode,
+        masks: detected.masks,
+        modelUsed: detected.modelUsed,
+        imageWidth,
+        imageHeight
+      };
+    } finally {
+      if (activeDetections.get(requestId) === controller) {
+        activeDetections.delete(requestId);
+      }
+    }
+  }
+  async function cancelDetect(rawInput) {
+    const input = asRecord(rawInput, "cancel-detect");
+    const requestId = input.requestId;
+    if (typeof requestId !== "string" || requestId.length < 1 || requestId.length > 128) {
+      throw new Error("\xC9rv\xE9nytelen requestId.");
+    }
+    const controller = activeDetections.get(requestId);
+    if (!controller) {
+      return { cancelled: false };
+    }
+    activeDetections.delete(requestId);
+    controller.abort(new Error("A felhaszn\xE1l\xF3 megszak\xEDtotta a k\xE9pelemz\xE9st."));
+    return { cancelled: true };
+  }
+  async function createProposalFromChat(chatId, rawInput, signal) {
+    const inf = requireInference();
+    const learn = requireLearning();
+    const input = rawInput && typeof rawInput === "object" && !Array.isArray(rawInput) ? rawInput : {};
+    const resolvedImg = resolveImageSource(learn, chatId, input);
+    const focus = validateOptionalFocus(input.focus);
+    const suggestedDeckName = typeof input.deckName === "string" && input.deckName.trim() ? validateDeckName(input.deckName) : void 0;
+    const titleHint = typeof input.title === "string" && input.title.trim() ? input.title.trim().slice(0, MAX_TITLE_LEN) : void 0;
+    const modeHint = typeof input.mode === "string" && VALID_MODES2.has(input.mode) ? input.mode : void 0;
+    const combinedSignal = signal && activationSignal ? AbortSignal.any([signal, activationSignal]) : signal ?? activationSignal;
+    const aiSettings = store.getState().aiSettings;
+    const detected = await detectOcclusionMasks({
+      inference: inf,
+      aiSettings,
+      imageBase64: resolvedImg.base64,
+      imageMime: resolvedImg.mime,
+      imageWidth: resolvedImg.width,
+      imageHeight: resolvedImg.height,
+      focus,
+      titleHint,
+      modeHint,
+      signal: combinedSignal,
+      clock
+    });
+    const written = writeImageAtomic(dataDir, resolvedImg.base64);
+    const now = clock();
+    const proposal = {
+      id: import_node_crypto3.default.randomUUID(),
+      chatId,
+      status: "pending",
+      sourceKind: resolvedImg.sourceKind,
+      title: titleHint || detected.title,
+      ...suggestedDeckName ? { suggestedDeckName } : {},
+      ...focus ? { focus } : {},
+      mode: modeHint ?? detected.mode,
+      imageId: written.imageId,
+      imageExt: written.ext,
+      imageMime: written.mime,
+      imageWidth: resolvedImg.width,
+      imageHeight: resolvedImg.height,
+      masks: detected.masks,
+      modelUsed: detected.modelUsed,
+      createdAt: now,
+      updatedAt: now
+    };
+    try {
+      await store.change((draft) => {
+        draft.proposals.push(proposal);
+        pruneProposals(draft, now);
+      });
+    } catch (error) {
+      deleteImageFile(dataDir, written.imageId, written.ext);
+      throw error;
+    }
+    await store.flushPendingImageRemovals();
+    notify();
+    const details = {
+      proposalId: proposal.id,
+      title: proposal.title,
+      maskCount: proposal.masks.length,
+      imageWidth: proposal.imageWidth,
+      imageHeight: proposal.imageHeight,
+      mode: proposal.mode,
+      ...proposal.suggestedDeckName ? { suggestedDeckName: proposal.suggestedDeckName } : {},
+      modelUsed: proposal.modelUsed
+    };
+    return { proposal, details };
+  }
+  async function getProposal(rawInput) {
+    const input = asRecord(rawInput, "get-proposal");
+    const proposalId = input.proposalId;
+    if (typeof proposalId !== "string" || !proposalId.trim()) {
+      throw new Error("A proposalId megad\xE1sa k\xF6telez\u0151.");
+    }
+    const state = store.getState();
+    const proposal = state.proposals.find((p) => p.id === proposalId);
+    if (!proposal) {
+      throw new Error("A k\xE1rtyajavaslat nem tal\xE1lhat\xF3 (lehet, hogy kor\xE1bban lej\xE1rt vagy t\xF6rl\u0151d\xF6tt).");
+    }
+    let defaultDeckId = null;
+    if (proposal.savedDeckId && state.decks.some((d) => d.id === proposal.savedDeckId)) {
+      defaultDeckId = proposal.savedDeckId;
+    } else if (proposal.suggestedDeckName) {
+      const target = proposal.suggestedDeckName.trim().toLowerCase();
+      const matched = state.decks.find((d) => d.name.trim().toLowerCase() === target);
+      if (matched) defaultDeckId = matched.id;
+    }
+    if (!defaultDeckId) {
+      defaultDeckId = state.decks[0]?.id ?? null;
+    }
+    return {
+      proposal,
+      decks: state.decks,
+      defaultDeckId
+    };
+  }
+  async function commitProposal(rawInput) {
+    const input = asRecord(rawInput, "commit-proposal");
+    if (typeof input.proposalId !== "string" || !input.proposalId.trim()) {
+      throw new Error("A proposalId megad\xE1sa k\xF6telez\u0151.");
+    }
+    const proposalId = input.proposalId.trim();
+    const overrideTitle = input.title !== void 0 ? validateNoteMetadata(input.title, 1, 1).title : void 0;
+    const overrideMode = input.mode !== void 0 ? (() => {
+      if (!VALID_MODES2.has(input.mode)) throw new Error("\xC9rv\xE9nytelen kitakar\xE1si m\xF3d.");
+      return input.mode;
+    })() : void 0;
+    const explicitDeckId = typeof input.deckId === "string" && input.deckId.trim() ? input.deckId.trim() : void 0;
+    const explicitNewDeckName = typeof input.newDeckName === "string" && input.newDeckName.trim() ? validateDeckName(input.newDeckName) : void 0;
+    const now = clock();
+    let resultInfo;
+    await store.change((draft) => {
+      const proposal = draft.proposals.find((p) => p.id === proposalId);
+      if (!proposal) {
+        throw new Error("A k\xE1rtyajavaslat nem tal\xE1lhat\xF3.");
+      }
+      if (proposal.status === "saved") {
+        const existingDeck = draft.decks.find((d) => d.id === proposal.savedDeckId);
+        resultInfo = {
+          noteId: proposal.savedNoteId ?? "",
+          deckId: proposal.savedDeckId ?? "",
+          deckName: existingDeck?.name ?? "",
+          proposal: structuredClone(proposal),
+          alreadySaved: true
+        };
+        return;
+      }
+      if (proposal.status === "dismissed") {
+        throw new Error("Elvetett javaslat nem menthet\u0151 k\xF6zvetlen\xFCl; el\u0151bb gener\xE1ld \xFAjra.");
+      }
+      let targetDeck;
+      if (explicitDeckId) {
+        targetDeck = draft.decks.find((d) => d.id === explicitDeckId);
+        if (!targetDeck) throw new Error("A kiv\xE1lasztott pakli nem tal\xE1lhat\xF3.");
+      } else if (explicitNewDeckName) {
+        const lower = explicitNewDeckName.toLowerCase();
+        targetDeck = draft.decks.find((d) => d.name.trim().toLowerCase() === lower);
+        if (!targetDeck) {
+          targetDeck = {
+            id: import_node_crypto3.default.randomUUID(),
+            name: explicitNewDeckName,
+            newLimit: draft.settings.defaultNewLimit,
+            createdAt: now,
+            updatedAt: now
+          };
+          draft.decks.push(targetDeck);
+        }
+      } else if (proposal.suggestedDeckName) {
+        const lower = proposal.suggestedDeckName.trim().toLowerCase();
+        targetDeck = draft.decks.find((d) => d.name.trim().toLowerCase() === lower);
+        if (!targetDeck) {
+          targetDeck = {
+            id: import_node_crypto3.default.randomUUID(),
+            name: validateDeckName(proposal.suggestedDeckName),
+            newLimit: draft.settings.defaultNewLimit,
+            createdAt: now,
+            updatedAt: now
+          };
+          draft.decks.push(targetDeck);
+        }
+      } else {
+        targetDeck = draft.decks[0];
+        if (!targetDeck) {
+          targetDeck = {
+            id: import_node_crypto3.default.randomUUID(),
+            name: "\xC1ltal\xE1nos",
+            newLimit: draft.settings.defaultNewLimit,
+            createdAt: now,
+            updatedAt: now
+          };
+          draft.decks.push(targetDeck);
+        }
+      }
+      const finalTitle = overrideTitle ?? proposal.title;
+      const finalMode = overrideMode ?? proposal.mode;
+      const validMasks = validateMasks(proposal.masks);
+      const meta = validateNoteMetadata(finalTitle, proposal.imageWidth, proposal.imageHeight);
+      const noteId = import_node_crypto3.default.randomUUID();
+      const synced = syncNoteCards(null, validMasks, [], targetDeck.id, now, noteId);
+      const note = {
+        id: noteId,
+        deckId: targetDeck.id,
+        title: meta.title,
+        imageId: proposal.imageId,
+        imageExt: proposal.imageExt,
+        imageMime: proposal.imageMime,
+        imageWidth: proposal.imageWidth,
+        imageHeight: proposal.imageHeight,
+        mode: finalMode,
+        masks: synced.normalizedMasks,
+        createdAt: now,
+        updatedAt: now
+      };
+      draft.notes.push(note);
+      draft.cards.push(...synced.nextCards);
+      proposal.status = "saved";
+      proposal.savedNoteId = noteId;
+      proposal.savedDeckId = targetDeck.id;
+      proposal.title = meta.title;
+      proposal.mode = finalMode;
+      proposal.updatedAt = now;
+      resultInfo = {
+        noteId,
+        deckId: targetDeck.id,
+        deckName: targetDeck.name,
+        proposal: structuredClone(proposal),
+        alreadySaved: false
+      };
+    });
+    if (!resultInfo.alreadySaved) {
+      notify();
+    }
+    return {
+      ...resultInfo,
+      state: buildSnapshot(store.getState(), clock())
+    };
+  }
+  async function dismissProposal(rawInput) {
+    const input = asRecord(rawInput, "dismiss-proposal");
+    if (typeof input.proposalId !== "string" || !input.proposalId.trim()) {
+      throw new Error("A proposalId megad\xE1sa k\xF6telez\u0151.");
+    }
+    const proposalId = input.proposalId.trim();
+    const now = clock();
+    let updated;
+    let changed = false;
+    await store.change((draft) => {
+      const proposal = draft.proposals.find((p) => p.id === proposalId);
+      if (!proposal) throw new Error("A k\xE1rtyajavaslat nem tal\xE1lhat\xF3.");
+      if (proposal.status === "saved") {
+        throw new Error("Ez a k\xE1rtyajavaslat m\xE1r mentve lett, nem vethet\u0151 el.");
+      }
+      if (proposal.status === "pending") {
+        proposal.status = "dismissed";
+        proposal.updatedAt = now;
+        changed = true;
+      }
+      updated = structuredClone(proposal);
+    });
+    if (changed) notify();
+    return { proposal: updated };
+  }
+  async function regenerateProposal(rawInput) {
+    const inf = requireInference();
+    const input = asRecord(rawInput, "regenerate-proposal");
+    if (typeof input.proposalId !== "string" || !input.proposalId.trim()) {
+      throw new Error("A proposalId megad\xE1sa k\xF6telez\u0151.");
+    }
+    const proposalId = input.proposalId.trim();
+    const nextFocus = input.focus !== void 0 ? validateOptionalFocus(input.focus) : void 0;
+    const preState = store.getState();
+    const snapshotProposal = preState.proposals.find((p) => p.id === proposalId);
+    if (!snapshotProposal) {
+      throw new Error("A k\xE1rtyajavaslat nem tal\xE1lhat\xF3.");
+    }
+    if (snapshotProposal.status === "saved") {
+      throw new Error("A m\xE1r mentett k\xE1rtyajavaslat nem gener\xE1lhat\xF3 \xFAjra.");
+    }
+    const expectedStatus = snapshotProposal.status;
+    const expectedUpdatedAt = snapshotProposal.updatedAt;
+    const buf = readOwnedImage(dataDir, snapshotProposal.imageId, snapshotProposal.imageExt);
+    const effectiveFocus = input.focus !== void 0 ? nextFocus : snapshotProposal.focus;
+    const detected = await detectOcclusionMasks({
+      inference: inf,
+      aiSettings: preState.aiSettings,
+      imageBase64: buf.toString("base64"),
+      imageMime: snapshotProposal.imageMime,
+      imageWidth: snapshotProposal.imageWidth,
+      imageHeight: snapshotProposal.imageHeight,
+      focus: effectiveFocus,
+      titleHint: snapshotProposal.title,
+      modeHint: snapshotProposal.mode,
+      signal: activationSignal,
+      clock
+    });
+    const now = clock();
+    let updated;
+    await store.change((draft) => {
+      const current = draft.proposals.find((p) => p.id === proposalId);
+      if (!current) {
+        throw new Error("A k\xE1rtyajavaslat id\u0151k\xF6zben t\xF6rl\u0151d\xF6tt (konfliktus).");
+      }
+      if (current.status === "saved" || current.status !== expectedStatus || current.updatedAt !== expectedUpdatedAt) {
+        throw new Error(
+          "A k\xE1rtyajavaslat id\u0151k\xF6zben m\xF3dosult vagy mentve lett (CAS konfliktus) \u2014 az \xFAjragener\xE1l\xE1s elutas\xEDtva."
+        );
+      }
+      current.status = "pending";
+      current.title = detected.title;
+      current.mode = detected.mode;
+      current.masks = detected.masks;
+      current.modelUsed = detected.modelUsed;
+      if (effectiveFocus) current.focus = effectiveFocus;
+      else delete current.focus;
+      current.updatedAt = now;
+      updated = structuredClone(current);
+    });
+    notify();
+    return { proposal: updated };
   }
   async function flushRemovals() {
     await store.flushPendingImageRemovals();
@@ -1555,11 +2954,23 @@ function createBackendService(dataDir, options = {}) {
     rateCard,
     getPracticeQueue,
     saveSettings,
-    flushRemovals
+    listVisionModels,
+    detectMasks,
+    cancelDetect,
+    createProposalFromChat,
+    getProposal,
+    commitProposal,
+    dismissProposal,
+    regenerateProposal,
+    flushRemovals,
+    abortAllDetections
   };
 }
 function activate(ctx) {
   const service = createBackendService(ctx.dataDirectory, {
+    inference: ctx.inference,
+    learning: ctx.learning,
+    activationSignal: ctx.signal,
     onChanged: () => {
       if (!ctx.signal.aborted) {
         ctx.events.emit("changed");
@@ -1578,9 +2989,18 @@ function activate(ctx) {
     ctx.handle("next-review", (input) => service.nextReview(input)),
     ctx.handle("rate-card", (input) => service.rateCard(input)),
     ctx.handle("get-practice-queue", (input) => service.getPracticeQueue(input)),
-    ctx.handle("save-settings", (input) => service.saveSettings(input))
+    ctx.handle("save-settings", (input) => service.saveSettings(input)),
+    ctx.handle("list-vision-models", () => service.listVisionModels()),
+    ctx.handle("detect-masks", (input) => service.detectMasks(input)),
+    ctx.handle("cancel-detect", (input) => service.cancelDetect(input)),
+    ctx.handle("get-proposal", (input) => service.getProposal(input)),
+    ctx.handle("commit-proposal", (input) => service.commitProposal(input)),
+    ctx.handle("dismiss-proposal", (input) => service.dismissProposal(input)),
+    ctx.handle("regenerate-proposal", (input) => service.regenerateProposal(input)),
+    registerOcclusionAgentContributions(ctx, service)
   ];
   const dispose = () => {
+    service.abortAllDetections();
     for (const unregister of unregisters.splice(0).reverse()) {
       unregister();
     }

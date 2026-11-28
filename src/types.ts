@@ -114,14 +114,51 @@ export interface IdempotencyRecord {
   createdAt: number;
 }
 
+export interface VisionModelRef {
+  provider: string;
+  id: string;
+}
+
+export interface AiSettings {
+  visionModel: VisionModelRef | null;
+  autoDetectOnPaste: boolean;
+}
+
+export type ProposalStatus = "pending" | "saved" | "dismissed";
+export type ProposalSourceKind = "chat-inline" | "chat-snapshot";
+
+export interface OcclusionProposal {
+  id: string;
+  chatId: string;
+  status: ProposalStatus;
+  sourceKind: ProposalSourceKind;
+  title: string;
+  suggestedDeckName?: string;
+  focus?: string;
+  mode: OcclusionMode;
+  imageId: string;
+  imageExt: ImageExt;
+  imageMime: ImageMime;
+  imageWidth: number;
+  imageHeight: number;
+  masks: OcclusionMask[];
+  modelUsed: string;
+  savedNoteId?: string;
+  savedDeckId?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface StoreState {
   version: 1;
   revision: number;
   settings: FsrsSettings;
+  aiSettings: AiSettings;
   decks: OcclusionDeck[];
   notes: OcclusionNote[];
   cards: OcclusionCard[];
   logs: ReviewLog[];
+  proposals: OcclusionProposal[];
   pendingImageRemovals: PendingImageRemoval[];
   recentRateRequests: IdempotencyRecord[];
 }
@@ -155,6 +192,7 @@ export interface GlobalStats {
 export interface StateSnapshot {
   revision: number;
   settings: FsrsSettings;
+  aiSettings: AiSettings;
   decks: OcclusionDeck[];
   notes: OcclusionNote[];
   cards: OcclusionCard[];
@@ -174,7 +212,101 @@ export interface SaveNoteInput {
   mode: OcclusionMode;
   masks: OcclusionMask[];
   image?: SaveNoteImageInput;
+  proposalId?: string;
 }
+
+export interface VisionModelOption {
+  provider: string;
+  id: string;
+  name: string;
+  reasoning: boolean;
+}
+
+export interface ActiveVisionDefaultInfo {
+  provider: string;
+  id: string;
+  label: string;
+  source: "vision-slot" | "defaults";
+}
+
+export interface ListVisionModelsResult {
+  models: VisionModelOption[];
+  activeDefault: ActiveVisionDefaultInfo | null;
+  aiSettings: AiSettings;
+}
+
+export interface DetectMasksInput {
+  requestId?: string;
+  imageBase64?: string;
+  imageId?: string;
+  focus?: string;
+  titleHint?: string;
+  modeHint?: OcclusionMode;
+}
+
+export interface DetectMasksResult {
+  title: string;
+  mode: OcclusionMode;
+  masks: RectMask[];
+  modelUsed: string;
+  imageWidth: number;
+  imageHeight: number;
+}
+
+export interface CancelDetectResult {
+  cancelled: boolean;
+}
+
+export interface GetProposalResult {
+  proposal: OcclusionProposal;
+  decks: OcclusionDeck[];
+  defaultDeckId: string | null;
+}
+
+export interface CommitProposalInput {
+  proposalId: string;
+  deckId?: string;
+  newDeckName?: string;
+  title?: string;
+  mode?: OcclusionMode;
+}
+
+export interface CommitProposalResult {
+  noteId: string;
+  deckId: string;
+  deckName: string;
+  proposal: OcclusionProposal;
+  state: StateSnapshot;
+  alreadySaved: boolean;
+}
+
+export interface DismissProposalResult {
+  proposal: OcclusionProposal;
+}
+
+export interface RegenerateProposalInput {
+  proposalId: string;
+  focus?: string;
+}
+
+export interface RegenerateProposalResult {
+  proposal: OcclusionProposal;
+}
+
+export interface ProposalToolDetails {
+  proposalId: string;
+  title: string;
+  maskCount: number;
+  imageWidth: number;
+  imageHeight: number;
+  mode: OcclusionMode;
+  suggestedDeckName?: string;
+  modelUsed: string;
+}
+
+export type SaveSettingsInput = Partial<FsrsSettings> & {
+  aiSettings?: Partial<AiSettings>;
+};
 
 export interface SaveNoteResult {
   noteId: string;

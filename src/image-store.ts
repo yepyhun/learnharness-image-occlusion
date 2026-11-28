@@ -5,6 +5,8 @@ import type { ImageExt, ImageMime } from "./types.ts";
 
 export const MAX_BASE64_LENGTH = 14_000_000;
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+export const MAX_IMAGE_DIMENSION = 16_384;
+export const MAX_IMAGE_PIXELS = 64_000_000;
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const VALID_EXTS = new Set<ImageExt>(["png", "jpg", "webp", "gif"]);
@@ -114,6 +116,149 @@ export function decodeAndValidateBase64Image(rawBase64: unknown): {
   }
 
   return { buffer, ext: detected.ext, mime: detected.mime };
+}
+
+function validateParsedDimensions(width: number, height: number): { width: number; height: number } {
+  if (
+    !Number.isInteger(width) ||
+    !Number.isInteger(height) ||
+    width < 1 ||
+    height < 1 ||
+    width > MAX_IMAGE_DIMENSION ||
+    height > MAX_IMAGE_DIMENSION
+  ) {
+    throw new Error(
+      `Érvénytelen képméret (${width}×${height}): minden dimenzió 1–${MAX_IMAGE_DIMENSION} px között lehet.`,
+    );
+  }
+  if (width * height > MAX_IMAGE_PIXELS) {
+    throw new Error(
+      `A kép felbontása túl nagy (${width}×${height} px; korlát: ${MAX_IMAGE_PIXELS} pixel).`,
+    );
+  }
+  return { width, height };
+}
+
+function parsePngDimensions(buf: Buffer): { width: number; height: number } {
+  if (buf.length < 24 || buf.toString("ascii", 12, 16) !== "IHDR") {
+    throw new Error("Sérült vagy hiányos PNG IHDR fejléc.");
+  }
+  return validateParsedDimensions(buf.readUInt32BE(16), buf.readUInt32BE(20));
+}
+
+function parseGifDimensions(buf: Buffer): { width: number; height: number } {
+  if (buf.length < 10) {
+    throw new Error("Sérült vagy hiányos GIF fejléc.");
+  }
+  return validateParsedDimensions(buf.readUInt16LE(6), buf.readUInt16LE(8));
+}
+
+function parseJpegDimensions(buf: Buffer): { width: number; height: number } {
+  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) {
+    throw new Error("Sérült JPEG fejléc.");
+  }
+  let pos = 2;
+  while (pos + 1 < buf.length) {
+    // Skip any non-marker padding bytes until 0xFF
+    if (buf[pos] !== 0xff) {
+      pos += 1;
+      continue;
+    }
+    while (pos < buf.length && buf[pos] === 0xff) {
+      pos += 1;
+    }
+    if (pos >= buf.length) break;
+    const marker = buf[pos]!;
+    pos += 1;
+
+    // Standalone markers without length
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      continue;
+    }
+    // EOI or SOS (scan data follows)
+    if (marker === 0xd9 || marker === 0xda) {
+      break;
+    }
+    if (pos + 1 >= buf.length) break;
+    const segLen = buf.readUInt16BE(pos);
+    if (segLen < 2 || pos + segLen > buf.length) {
+      throw new Error("Érvénytelen JPEG szegmenshossz.");
+    }
+
+    // SOF0..SOF15 excluding DHT (0xC4), JPG (0xC8), DAC (0xCC)
+    const isSof =
+      marker >= 0xc0 &&
+      marker <= 0xcf &&
+      marker !== 0xc4 &&
+      marker !== 0xc8 &&
+      marker !== 0xcc;
+    if (isSof) {
+      if (segLen < 7 || pos + 7 > buf.length) {
+        throw new Error("Hiányos JPEG SOF szegmens.");
+      }
+      const height = buf.readUInt16BE(pos + 3);
+      const width = buf.readUInt16BE(pos + 5);
+      return validateParsedDimensions(width, height);
+    }
+    pos += segLen;
+  }
+  throw new Error("A JPEG kép dimenziói nem olvashatók ki (hiányzó SOF fejléc).");
+}
+
+function parseWebpDimensions(buf: Buffer): { width: number; height: number } {
+  if (buf.length < 20 || buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WEBP") {
+    throw new Error("Sérült WebP fejléc.");
+  }
+  let pos = 12;
+  while (pos + 8 <= buf.length) {
+    const fourcc = buf.toString("ascii", pos, pos + 4);
+    const chunkSize = buf.readUInt32LE(pos + 4);
+    const dataStart = pos + 8;
+
+    if (fourcc === "VP8X") {
+      if (dataStart + 10 > buf.length) throw new Error("Hiányos WebP VP8X blokk.");
+      const width = 1 + (buf[dataStart + 4]! | (buf[dataStart + 5]! << 8) | (buf[dataStart + 6]! << 16));
+      const height = 1 + (buf[dataStart + 7]! | (buf[dataStart + 8]! << 8) | (buf[dataStart + 9]! << 16));
+      return validateParsedDimensions(width, height);
+    }
+
+    if (fourcc === "VP8L") {
+      if (dataStart + 5 > buf.length || buf[dataStart] !== 0x2f) {
+        throw new Error("Hiányos vagy érvénytelen WebP VP8L blokk.");
+      }
+      const bits = buf.readUInt32LE(dataStart + 1);
+      const width = (bits & 0x3fff) + 1;
+      const height = ((bits >>> 14) & 0x3fff) + 1;
+      return validateParsedDimensions(width, height);
+    }
+
+    if (fourcc === "VP8 ") {
+      if (
+        dataStart + 10 > buf.length ||
+        buf[dataStart + 3] !== 0x9d ||
+        buf[dataStart + 4] !== 0x01 ||
+        buf[dataStart + 5] !== 0x2a
+      ) {
+        throw new Error("Hiányos vagy érvénytelen WebP VP8 kulcskocka.");
+      }
+      const width = buf.readUInt16LE(dataStart + 6) & 0x3fff;
+      const height = buf.readUInt16LE(dataStart + 8) & 0x3fff;
+      return validateParsedDimensions(width, height);
+    }
+
+    const padded = chunkSize + (chunkSize & 1);
+    if (padded < 0 || dataStart + padded > buf.length) break;
+    pos = dataStart + padded;
+  }
+  throw new Error("A WebP kép dimenziói nem olvashatók ki.");
+}
+
+export function readImageDimensions(buf: Buffer, ext: ImageExt): { width: number; height: number } {
+  if (ext === "png") return parsePngDimensions(buf);
+  if (ext === "gif") return parseGifDimensions(buf);
+  if (ext === "jpg") return parseJpegDimensions(buf);
+  if (ext === "webp") return parseWebpDimensions(buf);
+  throw new Error(`Nem támogatott képkiterjesztés: ${String(ext)}`);
 }
 
 export function ensureImagesDir(dataDir: string): string {

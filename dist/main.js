@@ -462,6 +462,15 @@ var ImageUrlCache = class {
   }
 };
 
+// src/icons.ts
+var ICON_OCCLUSION = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="6" y="7" width="5" height="4" rx="0.8" fill="currentColor" opacity="0.35"/><rect x="13" y="13" width="5" height="4" rx="0.8" fill="currentColor" opacity="0.35"/><path d="M6 15l3-3 2 2 4-4 3 3"/></svg>';
+var ICON_PLUS = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
+var ICON_PLAY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
+var ICON_PRACTICE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12a8 8 0 0 1 13.66-5.66L20 8.5"/><path d="M20 4v4.5h-4.5"/><path d="M20 12a8 8 0 0 1-13.66 5.66L4 15.5"/><path d="M4 20v-4.5h4.5"/></svg>';
+var ICON_TRASH = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/></svg>';
+var ICON_SETTINGS = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c0 .66.39 1.26 1 1.51.17.07.35.1.54.1H21a2 2 0 0 1 0 4h-.09c-.66 0-1.26.39-1.51 1Z"/></svg>';
+var ICON_SPARKLES = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3Z"/><path d="M19 3v3M20.5 4.5h-3M5 17v3M6.5 18.5h-3"/></svg>';
+
 // src/svg-stage.ts
 var SVG_NS = "http://www.w3.org/2000/svg";
 function svgEl(tag, attrs = {}) {
@@ -739,11 +748,22 @@ function groupBadgeMap(masks) {
   return map;
 }
 function openEditorSurface(options) {
-  const { ctx, parentSignal, imageCache, decks, defaultDeckId, existingNote, onSaved } = options;
+  const {
+    ctx,
+    parentSignal,
+    imageCache,
+    decks,
+    defaultDeckId,
+    existingNote,
+    initialProposal,
+    aiSettings,
+    onSaved
+  } = options;
+  const activeProposal = existingNote ? null : initialProposal ?? null;
   let handle = null;
   handle = ctx.ui.openSurface(
     {
-      title: existingNote ? `Szerkeszt\xE9s: ${existingNote.title}` : "\xDAj k\xE9pkitakar\xE1s k\xE1rtya",
+      title: existingNote ? `Szerkeszt\xE9s: ${existingNote.title}` : activeProposal ? `Javaslat szerkeszt\xE9se: ${activeProposal.title}` : "\xDAj k\xE9pkitakar\xE1s k\xE1rtya",
       background: "opaque",
       content: (container, hostSignal) => {
         const scope = lifetime(parentSignal, hostSignal, ctx.signal);
@@ -751,8 +771,8 @@ function openEditorSurface(options) {
         const root = el("div", "io-root io-surface io-editor-surface");
         root.tabIndex = -1;
         root.setAttribute("data-plugin-initial-focus", "");
-        let tool = existingNote ? "select" : "rect";
-        let masks = existingNote ? cloneMasks(existingNote.masks) : [];
+        let tool = existingNote || activeProposal ? "select" : "rect";
+        let masks = existingNote ? cloneMasks(existingNote.masks) : activeProposal ? cloneMasks(activeProposal.masks) : [];
         let selectedIds = /* @__PURE__ */ new Set();
         let draftPolygon = [];
         let draftRect = null;
@@ -761,10 +781,13 @@ function openEditorSurface(options) {
         let redoStack = [];
         let uploadedImage = null;
         let acquiredExisting = null;
-        let imageWidth = existingNote?.imageWidth ?? 0;
-        let imageHeight = existingNote?.imageHeight ?? 0;
-        let hasImage = Boolean(existingNote);
+        let imageWidth = existingNote?.imageWidth ?? activeProposal?.imageWidth ?? 0;
+        let imageHeight = existingNote?.imageHeight ?? activeProposal?.imageHeight ?? 0;
+        let hasImage = Boolean(existingNote || activeProposal);
         let saving = false;
+        let aiBusy = false;
+        let aiGeneration = 0;
+        let activeAiRequestId = null;
         let dragOp = null;
         const header = el("header", "io-surface-header");
         const headerTitle = el(
@@ -858,7 +881,7 @@ function openEditorSurface(options) {
         titleInput.type = "text";
         titleInput.maxLength = 200;
         titleInput.placeholder = "Pl. Naprendszer bolyg\xF3i";
-        titleInput.value = existingNote?.title ?? "";
+        titleInput.value = existingNote?.title ?? activeProposal?.title ?? "";
         titleField.append(el("span", "io-label", "K\xE1rtya c\xEDme"), titleInput);
         const deckField = el("label", "io-field");
         const deckSelect = el("select", "io-input");
@@ -867,8 +890,22 @@ function openEditorSurface(options) {
           opt.value = d.id;
           deckSelect.append(opt);
         }
-        deckSelect.value = existingNote?.deckId ?? defaultDeckId ?? decks[0]?.id ?? "";
-        deckField.append(el("span", "io-label", "Pakli"), deckSelect);
+        let newDeckNameInput = null;
+        if (decks.length === 0) {
+          const createOpt = el("option", void 0, "+ \xDAj pakli l\xE9trehoz\xE1sa");
+          createOpt.value = "__create_new__";
+          deckSelect.append(createOpt);
+          deckSelect.value = "__create_new__";
+          newDeckNameInput = el("input", "io-input");
+          newDeckNameInput.type = "text";
+          newDeckNameInput.maxLength = 120;
+          newDeckNameInput.placeholder = "\xDAj pakli neve";
+          newDeckNameInput.value = activeProposal?.suggestedDeckName ?? "\xC1ltal\xE1nos";
+          deckField.append(el("span", "io-label", "Pakli"), deckSelect, newDeckNameInput);
+        } else {
+          deckSelect.value = existingNote?.deckId ?? defaultDeckId ?? decks[0]?.id ?? "";
+          deckField.append(el("span", "io-label", "Pakli"), deckSelect);
+        }
         const modeField = el("label", "io-field");
         const modeSelect = el("select", "io-input");
         const optAll = el("option", void 0, "Mindet takar, egyet k\xE9rdez");
@@ -876,7 +913,7 @@ function openEditorSurface(options) {
         const optOne = el("option", void 0, "Egyet takar, egyet k\xE9rdez");
         optOne.value = "hide-one-guess-one";
         modeSelect.append(optAll, optOne);
-        modeSelect.value = existingNote?.mode ?? "hide-all-guess-one";
+        modeSelect.value = existingNote?.mode ?? activeProposal?.mode ?? "hide-all-guess-one";
         modeField.append(el("span", "io-label", "Kitakar\xE1si m\xF3d"), modeSelect);
         const replaceRow = el("div", "io-field");
         const btnReplaceImg = el("button", "io-btn io-btn-sm", hasImage ? "K\xE9p cser\xE9je\u2026" : "K\xE9p bet\xF6lt\xE9se\u2026");
@@ -888,6 +925,37 @@ function openEditorSurface(options) {
           hasImage ? `${imageWidth} \xD7 ${imageHeight} px` : "Nincs k\xE9p bet\xF6ltve"
         );
         replaceRow.append(btnReplaceImg, imgInfo);
+        const aiBox = el("section", "io-inspector-card io-ai-card");
+        const aiHeading = el("h3", "io-inspector-heading", "AI automatikus kitakar\xE1s");
+        const aiFocusField = el("label", "io-field");
+        const aiFocusInput = el("input", "io-input");
+        aiFocusInput.type = "text";
+        aiFocusInput.maxLength = 500;
+        aiFocusInput.placeholder = "Opcion\xE1lis f\xF3kusz (pl. csak a f\u0151 feliratok)";
+        aiFocusInput.value = activeProposal?.focus ?? "";
+        aiFocusField.append(el("span", "io-label", "F\xF3kusz"), aiFocusInput);
+        const aiActions = el("div", "io-ai-actions");
+        const aiBtnSlot = el("span", "io-btn-slot");
+        const btnAiCancel = el("button", "io-btn io-btn-sm io-btn-danger", "M\xE9gse");
+        btnAiCancel.type = "button";
+        btnAiCancel.hidden = true;
+        aiActions.append(aiBtnSlot, btnAiCancel);
+        const aiStatusEl = el("p", "io-muted io-ai-status");
+        aiBox.append(aiHeading, aiFocusField, aiActions, aiStatusEl);
+        const aiDetectBtnHandle = ctx.ui.mountButton(
+          aiBtnSlot,
+          {
+            label: "AI automatikus kitakar\xE1s",
+            icon: ICON_SPARKLES,
+            size: "sm",
+            variant: "secondary",
+            disabled: !hasImage,
+            onClick: () => {
+              void runAiDetect({ auto: false });
+            }
+          },
+          { signal }
+        );
         const maskBox = el("section", "io-inspector-card");
         const maskHeading = el("h3", "io-inspector-heading", "Kijel\xF6lt maszk");
         const maskEmpty = el("p", "io-muted", "Jel\xF6lj ki egy maszkot a r\xE9szletek szerkeszt\xE9s\xE9hez.");
@@ -914,7 +982,7 @@ function openEditorSurface(options) {
         const errorBox = el("p", "io-error");
         errorBox.setAttribute("role", "alert");
         statusBar.append(maskSummary, errorBox);
-        sidebar.append(titleField, deckField, modeField, replaceRow, maskBox, statusBar);
+        sidebar.append(titleField, deckField, modeField, replaceRow, aiBox, maskBox, statusBar);
         body.append(stageCol, sidebar);
         root.append(header, body);
         container.append(root);
@@ -1044,6 +1112,84 @@ function openEditorSurface(options) {
           const cardCount = new Set(masks.map((m) => m.groupId ? `g:${m.groupId}` : `m:${m.id}`)).size;
           maskSummary.textContent = masks.length === 0 ? "Legal\xE1bb 1 maszk sz\xFCks\xE9ges a ment\xE9shez." : `${masks.length} maszk \u2192 ${cardCount} tanul\xF3k\xE1rtya`;
           btnSave.disabled = saving || !hasImage || masks.length === 0;
+          btnAiCancel.hidden = !aiBusy;
+          aiDetectBtnHandle.update({
+            label: aiBusy ? "AI elemz\xE9s\u2026" : "AI automatikus kitakar\xE1s",
+            disabled: aiBusy || saving || !hasImage
+          });
+        }
+        function cancelActiveAiDetect(statusMsg) {
+          aiGeneration += 1;
+          if (activeAiRequestId) {
+            const reqId = activeAiRequestId;
+            activeAiRequestId = null;
+            void ctx.call("cancel-detect", { requestId: reqId }).catch(() => void 0);
+          }
+          if (aiBusy) {
+            aiBusy = false;
+            if (statusMsg !== void 0 && !signal.aborted) {
+              aiStatusEl.textContent = statusMsg;
+            }
+            if (!signal.aborted) updateControls();
+          }
+        }
+        btnAiCancel.addEventListener(
+          "click",
+          () => cancelActiveAiDetect("AI elemz\xE9s megszak\xEDtva."),
+          { signal }
+        );
+        async function runAiDetect(opts) {
+          if (!hasImage || signal.aborted) return;
+          if (aiBusy) cancelActiveAiDetect();
+          const gen = ++aiGeneration;
+          const requestId = crypto.randomUUID();
+          activeAiRequestId = requestId;
+          aiBusy = true;
+          showError("");
+          aiStatusEl.textContent = opts.auto ? "Automatikus AI felirat-felismer\xE9s folyamatban\u2026" : "AI k\xE9pelemz\xE9s folyamatban\u2026";
+          updateControls();
+          try {
+            const payload = {
+              requestId,
+              ...uploadedImage ? { imageBase64: uploadedImage.base64 } : { imageId: existingNote?.imageId ?? activeProposal?.imageId },
+              ...aiFocusInput.value.trim() ? { focus: aiFocusInput.value.trim() } : {},
+              ...titleInput.value.trim() ? { titleHint: titleInput.value.trim() } : {},
+              modeHint: modeSelect.value
+            };
+            const res = await ctx.call("detect-masks", payload);
+            if (signal.aborted || gen !== aiGeneration) return;
+            if (opts.auto && masks.length > 0) {
+              aiStatusEl.textContent = "A k\xE9zi maszkok megmaradtak \u2014 az AI javaslatot nem \xEDrtuk fel\xFCl.";
+              return;
+            }
+            pushHistory();
+            masks = cloneMasks(res.masks);
+            selectedIds.clear();
+            if (!titleInput.value.trim() && res.title) {
+              titleInput.value = res.title;
+            }
+            aiStatusEl.textContent = `${res.masks.length} maszk felismerve (${res.modelUsed}) \xB7 Ctrl+Z visszavonja.`;
+            tool = "select";
+            stage.setPanToolActive(false);
+            renderAll();
+          } catch (cause) {
+            if (signal.aborted || gen !== aiGeneration) return;
+            const msg = cause instanceof Error ? cause.message : String(cause);
+            aiStatusEl.textContent = "";
+            if (!opts.auto) {
+              showError(msg);
+            } else {
+              aiStatusEl.textContent = `Automatikus felismer\xE9s sikertelen: ${msg}`;
+            }
+          } finally {
+            if (activeAiRequestId === requestId) {
+              activeAiRequestId = null;
+            }
+            if (gen === aiGeneration) {
+              aiBusy = false;
+              if (!signal.aborted) updateControls();
+            }
+          }
         }
         function renderOverlay() {
           stage.overlayLayer.replaceChildren();
@@ -1166,6 +1312,7 @@ function openEditorSurface(options) {
         async function loadFile(file, fallbackName) {
           try {
             showError("");
+            cancelActiveAiDetect();
             const prepared = await prepareImageForUpload(file);
             if (signal.aborted) {
               URL.revokeObjectURL(prepared.previewUrl);
@@ -1191,6 +1338,10 @@ function openEditorSurface(options) {
               titleInput.value = fallbackName.replace(/\.[^.]+$/, "").slice(0, 200);
             }
             renderAll();
+            const autoEnabled = aiSettings?.autoDetectOnPaste !== false;
+            if (autoEnabled && !existingNote && !activeProposal && masks.length === 0) {
+              void runAiDetect({ auto: true });
+            }
           } catch (cause) {
             showError(cause instanceof Error ? cause.message : String(cause));
           }
@@ -1528,14 +1679,23 @@ function openEditorSurface(options) {
             try {
               showError("");
               if (!hasImage) throw new Error("El\u0151bb v\xE1lassz ki egy k\xE9pet.");
-              const deckId = deckSelect.value;
+              let deckId = deckSelect.value;
               if (!deckId) throw new Error("V\xE1lassz egy paklit.");
               const meta = validateNoteMetadata(titleInput.value, imageWidth, imageHeight);
               const validMasks = validateMasks(masks);
               saving = true;
               updateControls();
+              if (deckId === "__create_new__") {
+                const name = newDeckNameInput?.value.trim() || activeProposal?.suggestedDeckName || "\xC1ltal\xE1nos";
+                const createdDeckState = await ctx.call("create-deck", { name });
+                if (signal.aborted) return;
+                const created = createdDeckState.decks[createdDeckState.decks.length - 1];
+                if (!created) throw new Error("A pakli l\xE9trehoz\xE1sa sikertelen.");
+                deckId = created.id;
+              }
               const payload = {
                 ...existingNote ? { id: existingNote.id } : {},
+                ...activeProposal ? { proposalId: activeProposal.id } : {},
                 deckId,
                 title: meta.title,
                 mode: modeSelect.value,
@@ -1561,14 +1721,15 @@ function openEditorSurface(options) {
           },
           { signal }
         );
-        if (existingNote) {
-          void imageCache.acquireImageUrl(existingNote.imageId).then((acquired) => {
+        const initialImageOwner = existingNote ?? activeProposal;
+        if (initialImageOwner) {
+          void imageCache.acquireImageUrl(initialImageOwner.imageId).then((acquired) => {
             if (signal.aborted) {
               acquired.release();
               return;
             }
             acquiredExisting = acquired;
-            stage.setImage(acquired.url, existingNote.imageWidth, existingNote.imageHeight);
+            stage.setImage(acquired.url, initialImageOwner.imageWidth, initialImageOwner.imageHeight);
             renderAll();
           }).catch((cause) => {
             showError(cause instanceof Error ? cause.message : String(cause));
@@ -1576,6 +1737,8 @@ function openEditorSurface(options) {
         }
         renderAll();
         return () => {
+          cancelActiveAiDetect();
+          aiDetectBtnHandle.dispose();
           scope.abort();
           if (acquiredExisting) {
             acquiredExisting.release();
@@ -1594,14 +1757,6 @@ function openEditorSurface(options) {
   );
   return handle;
 }
-
-// src/icons.ts
-var ICON_OCCLUSION = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="6" y="7" width="5" height="4" rx="0.8" fill="currentColor" opacity="0.35"/><rect x="13" y="13" width="5" height="4" rx="0.8" fill="currentColor" opacity="0.35"/><path d="M6 15l3-3 2 2 4-4 3 3"/></svg>';
-var ICON_PLUS = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
-var ICON_PLAY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
-var ICON_PRACTICE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12a8 8 0 0 1 13.66-5.66L20 8.5"/><path d="M20 4v4.5h-4.5"/><path d="M20 12a8 8 0 0 1-13.66 5.66L4 15.5"/><path d="M4 20v-4.5h4.5"/></svg>';
-var ICON_TRASH = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/></svg>';
-var ICON_SETTINGS = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c0 .66.39 1.26 1 1.51.17.07.35.1.54.1H21a2 2 0 0 1 0 4h-.09c-.66 0-1.26.39-1.51 1Z"/></svg>';
 
 // src/review.ts
 function lifetime2(...parents) {
@@ -1973,7 +2128,8 @@ function openReviewSurface(options) {
   return handle;
 }
 
-// src/main.ts
+// src/tool-card.ts
+var NEW_DECK_OPTION = "__new_deck__";
 function el3(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -1981,6 +2137,452 @@ function el3(tag, className, text) {
   return node;
 }
 function errorMessage(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+function extractProposalDetails(tool) {
+  const candidates = [tool.output, tool.result?.details];
+  for (const raw of candidates) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const obj = raw;
+    if (typeof obj.proposalId === "string" && obj.proposalId.trim()) {
+      return {
+        proposalId: obj.proposalId.trim(),
+        title: typeof obj.title === "string" ? obj.title : "AI k\xE9pkitakar\xE1s",
+        maskCount: typeof obj.maskCount === "number" ? obj.maskCount : 0,
+        imageWidth: typeof obj.imageWidth === "number" ? obj.imageWidth : 0,
+        imageHeight: typeof obj.imageHeight === "number" ? obj.imageHeight : 0,
+        mode: obj.mode === "hide-one-guess-one" ? "hide-one-guess-one" : "hide-all-guess-one",
+        suggestedDeckName: typeof obj.suggestedDeckName === "string" ? obj.suggestedDeckName : void 0,
+        modelUsed: typeof obj.modelUsed === "string" ? obj.modelUsed : ""
+      };
+    }
+  }
+  return null;
+}
+function buildStaticOverlaySvg(width, height, masks) {
+  const w = Math.max(1, width);
+  const h = Math.max(1, height);
+  const svg = svgEl("svg", {
+    viewBox: `0 0 ${w} ${h}`,
+    class: "io-proposal-svg",
+    "aria-hidden": "true"
+  });
+  for (let i = 0; i < masks.length; i++) {
+    const m = masks[i];
+    if (m.kind === "rect") {
+      svg.append(
+        svgEl("rect", {
+          x: (m.x * w).toFixed(2),
+          y: (m.y * h).toFixed(2),
+          width: (m.w * w).toFixed(2),
+          height: (m.h * h).toFixed(2),
+          rx: Math.max(2, Math.min(w, h) * 4e-3).toFixed(1),
+          class: "io-proposal-mask-rect"
+        })
+      );
+      const badgeSize = Math.max(11, Math.min(22, Math.min(w, h) * 0.028));
+      const label = svgEl("text", {
+        x: ((m.x + m.w / 2) * w).toFixed(2),
+        y: ((m.y + m.h / 2) * h).toFixed(2),
+        "font-size": badgeSize.toFixed(1),
+        "text-anchor": "middle",
+        "dominant-baseline": "central",
+        class: "io-proposal-mask-num"
+      });
+      label.textContent = String(i + 1);
+      svg.append(label);
+    } else if (m.points.length >= 3) {
+      svg.append(
+        svgEl("polygon", {
+          points: m.points.map((p) => `${(p.x * w).toFixed(2)},${(p.y * h).toFixed(2)}`).join(" "),
+          class: "io-proposal-mask-rect"
+        })
+      );
+    }
+  }
+  return svg;
+}
+function createProposalToolRenderer(deps) {
+  const { ctx, imageCache, openStudioWithIntent, onStateUpdated } = deps;
+  return {
+    toolName: "propose_image_occlusion",
+    mount(container, tool) {
+      const scope = new AbortController();
+      const abort = () => scope.abort();
+      if (tool.signal.aborted || ctx.signal.aborted) {
+        abort();
+      } else {
+        tool.signal.addEventListener("abort", abort, { once: true });
+        ctx.signal.addEventListener("abort", abort, { once: true });
+      }
+      const signal = scope.signal;
+      const root = el3("section", "io-root io-proposal-card");
+      container.append(root);
+      let acquiredImage = null;
+      let acquiredImageId = null;
+      let currentData = null;
+      let busy = false;
+      let cardError = "";
+      let selectedDeckValue = "";
+      let newDeckNameDraft = "";
+      let renderScope = null;
+      let loadGen = 0;
+      function releaseImage() {
+        if (acquiredImage) {
+          acquiredImage.release();
+          acquiredImage = null;
+          acquiredImageId = null;
+        }
+      }
+      if (tool.state === "input-streaming" || tool.state === "input-available") {
+        const header = el3("div", "io-proposal-header");
+        header.append(
+          el3("span", "io-proposal-title", "K\xE9pkitakar\xE1s elemz\xE9se\u2026"),
+          el3("span", "io-proposal-badge io-badge-pending", "Folyamatban")
+        );
+        const desc = el3(
+          "p",
+          "io-muted io-proposal-msg",
+          "Az AI Vision modell \xE9ppen azonos\xEDtja a k\xE9pen tal\xE1lhat\xF3 feliratokat \xE9s maszkokat."
+        );
+        root.append(header, desc);
+        return () => {
+          tool.signal.removeEventListener("abort", abort);
+          ctx.signal.removeEventListener("abort", abort);
+          scope.abort();
+          root.remove();
+        };
+      }
+      if (tool.state === "output-error" || tool.result?.isError) {
+        const header = el3("div", "io-proposal-header");
+        header.append(
+          el3("span", "io-proposal-title", "K\xE9pkitakar\xE1s sikertelen"),
+          el3("span", "io-proposal-badge io-badge-error", "Hiba")
+        );
+        const errText = tool.errorText?.trim() || "Nem siker\xFClt elk\xE9sz\xEDteni a k\xE9pkitakar\xE1sos k\xE1rtyajavaslatot.";
+        root.append(header, el3("p", "io-error io-proposal-msg", errText));
+        return () => {
+          tool.signal.removeEventListener("abort", abort);
+          ctx.signal.removeEventListener("abort", abort);
+          scope.abort();
+          root.remove();
+        };
+      }
+      const details = extractProposalDetails(tool);
+      if (!details) {
+        root.append(
+          el3("p", "io-muted io-proposal-msg", "A k\xE9pkitakar\xE1sos javaslat r\xE9szletei nem olvashat\xF3k ki.")
+        );
+        return () => {
+          tool.signal.removeEventListener("abort", abort);
+          ctx.signal.removeEventListener("abort", abort);
+          scope.abort();
+          root.remove();
+        };
+      }
+      const proposalId = details.proposalId;
+      newDeckNameDraft = details.suggestedDeckName ?? "\xC1ltal\xE1nos";
+      function renderCard() {
+        if (signal.aborted) return;
+        renderScope?.abort();
+        renderScope = new AbortController();
+        const rs = renderScope.signal;
+        root.replaceChildren();
+        if (!currentData) {
+          const header2 = el3("div", "io-proposal-header");
+          header2.append(el3("span", "io-proposal-title", details.title));
+          if (cardError) {
+            header2.append(el3("span", "io-proposal-badge io-badge-muted", "Nem el\xE9rhet\u0151"));
+            root.append(header2, el3("p", "io-muted io-proposal-msg", cardError));
+          } else {
+            header2.append(el3("span", "io-proposal-badge io-badge-pending", "Bet\xF6lt\xE9s\u2026"));
+            root.append(header2, el3("p", "io-muted io-proposal-msg", "Javaslat bet\xF6lt\xE9se\u2026"));
+          }
+          return;
+        }
+        const { proposal, decks } = currentData;
+        if (proposal.status === "dismissed") {
+          const bar = el3("div", "io-proposal-dismissed");
+          const left = el3("div", "io-proposal-dismissed-info");
+          left.append(
+            el3("span", "io-proposal-title", proposal.title),
+            el3("span", "io-proposal-badge io-badge-muted", "Elvetve")
+          );
+          const btnRegen2 = el3("button", "io-btn io-btn-sm", busy ? "\xDAjragener\xE1l\xE1s\u2026" : "\xDAjragener\xE1l\xE1s");
+          btnRegen2.type = "button";
+          btnRegen2.disabled = busy;
+          btnRegen2.addEventListener("click", () => void handleRegenerate(), { signal: rs });
+          bar.append(left, btnRegen2);
+          root.append(bar);
+          if (cardError) {
+            const errP = el3("p", "io-error io-proposal-msg", cardError);
+            errP.setAttribute("role", "alert");
+            root.append(errP);
+          }
+          return;
+        }
+        const header = el3("div", "io-proposal-header");
+        const titleWrap = el3("div", "io-proposal-title-wrap");
+        titleWrap.append(
+          el3("span", "io-proposal-title", proposal.title),
+          el3(
+            "span",
+            "io-muted io-proposal-meta",
+            `${proposal.masks.length} maszk \xB7 ${proposal.mode === "hide-all-guess-one" ? "Mindet takar" : "Egyet takar"} \xB7 ${proposal.modelUsed}`
+          )
+        );
+        const badge = el3(
+          "span",
+          `io-proposal-badge ${proposal.status === "saved" ? "io-badge-saved" : "io-badge-pending"}`,
+          proposal.status === "saved" ? "Mentve pakliba" : "El\u0151n\xE9zet"
+        );
+        header.append(titleWrap, badge);
+        root.append(header);
+        const preview = el3("div", "io-proposal-preview");
+        preview.style.aspectRatio = `${Math.max(1, proposal.imageWidth)} / ${Math.max(1, proposal.imageHeight)}`;
+        if (acquiredImage && acquiredImageId === proposal.imageId) {
+          const img = el3("img", "io-proposal-img");
+          img.src = acquiredImage.url;
+          img.alt = proposal.title;
+          preview.append(img);
+        } else {
+          preview.append(el3("span", "io-muted", "K\xE9p bet\xF6lt\xE9se\u2026"));
+        }
+        preview.append(buildStaticOverlaySvg(proposal.imageWidth, proposal.imageHeight, proposal.masks));
+        root.append(preview);
+        if (cardError) {
+          const errP = el3("p", "io-error io-proposal-msg", cardError);
+          errP.setAttribute("role", "alert");
+          root.append(errP);
+        }
+        if (proposal.status === "saved") {
+          const savedDeck = decks.find((d) => d.id === proposal.savedDeckId);
+          if (savedDeck) {
+            root.append(el3("p", "io-muted io-proposal-msg", `Mentve ide: ${savedDeck.name}`));
+          }
+          const actions2 = el3("div", "io-proposal-actions");
+          if (proposal.savedNoteId) {
+            const noteId = proposal.savedNoteId;
+            const btnEdit = el3("button", "io-btn io-btn-sm", "Megnyit\xE1s szerkeszt\u0151ben");
+            btnEdit.type = "button";
+            btnEdit.addEventListener(
+              "click",
+              () => openStudioWithIntent({ kind: "edit-note", noteId }),
+              { signal: rs }
+            );
+            const btnPractice = el3("button", "io-btn io-btn-sm io-btn-primary", "Gyakorl\xE1s");
+            btnPractice.type = "button";
+            btnPractice.addEventListener(
+              "click",
+              () => openStudioWithIntent({ kind: "review-note", noteId, mode: "practice" }),
+              { signal: rs }
+            );
+            actions2.append(btnPractice, btnEdit);
+          }
+          root.append(actions2);
+          return;
+        }
+        const deckControls = el3("div", "io-proposal-deck-row");
+        const deckLabel = el3("label", "io-proposal-deck-label");
+        deckLabel.append(el3("span", "io-label", "Pakli:"));
+        const deckSelect = el3("select", "io-input io-proposal-select");
+        deckSelect.disabled = busy;
+        for (const d of decks) {
+          const opt = el3("option", void 0, d.name);
+          opt.value = d.id;
+          deckSelect.append(opt);
+        }
+        const newOpt = el3("option", void 0, "+ \xDAj pakli l\xE9trehoz\xE1sa\u2026");
+        newOpt.value = NEW_DECK_OPTION;
+        deckSelect.append(newOpt);
+        if (!selectedDeckValue) {
+          selectedDeckValue = currentData.defaultDeckId ?? NEW_DECK_OPTION;
+        } else if (selectedDeckValue !== NEW_DECK_OPTION && !decks.some((d) => d.id === selectedDeckValue)) {
+          selectedDeckValue = currentData.defaultDeckId ?? NEW_DECK_OPTION;
+        }
+        deckSelect.value = selectedDeckValue;
+        const newDeckInput = el3("input", "io-input io-proposal-new-deck");
+        newDeckInput.type = "text";
+        newDeckInput.maxLength = 120;
+        newDeckInput.placeholder = "\xDAj pakli neve\u2026";
+        newDeckInput.value = newDeckNameDraft;
+        newDeckInput.hidden = selectedDeckValue !== NEW_DECK_OPTION;
+        newDeckInput.disabled = busy;
+        deckSelect.addEventListener(
+          "change",
+          () => {
+            selectedDeckValue = deckSelect.value;
+            newDeckInput.hidden = selectedDeckValue !== NEW_DECK_OPTION;
+          },
+          { signal: rs }
+        );
+        newDeckInput.addEventListener(
+          "input",
+          () => {
+            newDeckNameDraft = newDeckInput.value;
+          },
+          { signal: rs }
+        );
+        deckLabel.append(deckSelect);
+        deckControls.append(deckLabel, newDeckInput);
+        root.append(deckControls);
+        const actions = el3("div", "io-proposal-actions");
+        const btnSave = el3(
+          "button",
+          "io-btn io-btn-sm io-btn-primary",
+          busy ? "Feldolgoz\xE1s\u2026" : "Ment\xE9s pakliba"
+        );
+        btnSave.type = "button";
+        btnSave.disabled = busy;
+        btnSave.addEventListener("click", () => void handleCommit(), { signal: rs });
+        const btnStudio = el3("button", "io-btn io-btn-sm", "Szerkeszt\xE9s st\xFAdi\xF3ban");
+        btnStudio.type = "button";
+        btnStudio.disabled = busy;
+        btnStudio.addEventListener(
+          "click",
+          () => openStudioWithIntent({ kind: "edit-proposal", proposalId: proposal.id }),
+          { signal: rs }
+        );
+        const btnRegen = el3("button", "io-btn io-btn-sm", "\xDAjragener\xE1l\xE1s");
+        btnRegen.type = "button";
+        btnRegen.disabled = busy;
+        btnRegen.addEventListener("click", () => void handleRegenerate(), { signal: rs });
+        const btnDismiss = el3("button", "io-btn io-btn-sm io-btn-danger", "Elvet\xE9s");
+        btnDismiss.type = "button";
+        btnDismiss.disabled = busy;
+        btnDismiss.addEventListener("click", () => void handleDismiss(), { signal: rs });
+        actions.append(btnSave, btnStudio, btnRegen, btnDismiss);
+        root.append(actions);
+      }
+      async function ensureImage(proposal) {
+        if (acquiredImage && acquiredImageId === proposal.imageId) return;
+        const gen = loadGen;
+        try {
+          const nextImg = await imageCache.acquireImageUrl(proposal.imageId);
+          if (signal.aborted || gen !== loadGen) {
+            nextImg.release();
+            return;
+          }
+          releaseImage();
+          acquiredImage = nextImg;
+          acquiredImageId = proposal.imageId;
+          renderCard();
+        } catch {
+        }
+      }
+      async function loadProposal() {
+        if (signal.aborted) return;
+        const gen = ++loadGen;
+        try {
+          const data = await ctx.call("get-proposal", { proposalId });
+          if (signal.aborted || gen !== loadGen) return;
+          currentData = data;
+          cardError = "";
+          if (data.proposal.suggestedDeckName && !newDeckNameDraft) {
+            newDeckNameDraft = data.proposal.suggestedDeckName;
+          }
+          renderCard();
+          void ensureImage(data.proposal);
+        } catch (cause) {
+          if (signal.aborted || gen !== loadGen) return;
+          currentData = null;
+          cardError = errorMessage(cause);
+          renderCard();
+        }
+      }
+      async function handleCommit() {
+        if (busy || signal.aborted || !currentData) return;
+        busy = true;
+        cardError = "";
+        renderCard();
+        try {
+          const payload = { proposalId };
+          if (selectedDeckValue === NEW_DECK_OPTION) {
+            const trimmed = newDeckNameDraft.trim();
+            if (!trimmed) throw new Error("Add meg az \xFAj pakli nev\xE9t.");
+            payload.newDeckName = trimmed;
+          } else if (selectedDeckValue) {
+            payload.deckId = selectedDeckValue;
+          }
+          const res = await ctx.call("commit-proposal", payload);
+          if (signal.aborted) return;
+          onStateUpdated(res.state);
+          currentData = {
+            proposal: res.proposal,
+            decks: res.state.decks,
+            defaultDeckId: res.deckId
+          };
+        } catch (cause) {
+          cardError = errorMessage(cause);
+        } finally {
+          busy = false;
+          if (!signal.aborted) renderCard();
+        }
+      }
+      async function handleRegenerate() {
+        if (busy || signal.aborted) return;
+        busy = true;
+        cardError = "";
+        renderCard();
+        try {
+          const res = await ctx.call("regenerate-proposal", { proposalId });
+          if (signal.aborted) return;
+          if (currentData) {
+            currentData = { ...currentData, proposal: res.proposal };
+          }
+        } catch (cause) {
+          cardError = errorMessage(cause);
+        } finally {
+          busy = false;
+          if (!signal.aborted) renderCard();
+        }
+      }
+      async function handleDismiss() {
+        if (busy || signal.aborted) return;
+        busy = true;
+        cardError = "";
+        renderCard();
+        try {
+          const res = await ctx.call("dismiss-proposal", { proposalId });
+          if (signal.aborted) return;
+          if (currentData) {
+            currentData = { ...currentData, proposal: res.proposal };
+          }
+        } catch (cause) {
+          cardError = errorMessage(cause);
+        } finally {
+          busy = false;
+          if (!signal.aborted) renderCard();
+        }
+      }
+      const unsubNotif = ctx.onNotification((event) => {
+        if (!signal.aborted && (!event.pluginId || event.pluginId === ctx.manifest.id) && event.topic === "changed" && !busy) {
+          void loadProposal();
+        }
+      });
+      renderCard();
+      void loadProposal();
+      return () => {
+        unsubNotif();
+        renderScope?.abort();
+        tool.signal.removeEventListener("abort", abort);
+        ctx.signal.removeEventListener("abort", abort);
+        scope.abort();
+        releaseImage();
+        root.remove();
+      };
+    }
+  };
+}
+
+// src/main.ts
+function el4(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== void 0) node.textContent = text;
+  return node;
+}
+function errorMessage2(error) {
   return error instanceof Error ? error.message : String(error);
 }
 function lifetime3(...parents) {
@@ -2034,6 +2636,19 @@ function activate(ctx) {
   let refreshAgain = false;
   const observers = /* @__PURE__ */ new Set();
   const registrations = [];
+  let pendingStudioIntent = null;
+  let studioIntentConsumer = null;
+  const openStudioWithIntent = (intent) => {
+    if (ctx.signal.aborted) return;
+    pendingStudioIntent = intent;
+    if (studioIntentConsumer && snapshot) {
+      const nextIntent = pendingStudioIntent;
+      pendingStudioIntent = null;
+      studioIntentConsumer(nextIntent, snapshot);
+      return;
+    }
+    ctx.app.openView("studio");
+  };
   const publish = (next) => {
     if (!next || ctx.signal.aborted) return;
     if (snapshot && next.revision < snapshot.revision) return;
@@ -2041,7 +2656,7 @@ function activate(ctx) {
     for (const fn of observers) fn(next);
   };
   const reportError = (err) => {
-    const msg = errorMessage(err);
+    const msg = errorMessage2(err);
     for (const fn of observers) fn(null, msg);
   };
   const refresh = () => {
@@ -2077,7 +2692,7 @@ function activate(ctx) {
     return handle;
   }
   function mountHostButton(parent, label, action, signal, opts = {}) {
-    const slot = el3("span", "io-btn-slot");
+    const slot = el4("span", "io-btn-slot");
     parent.append(slot);
     let pending = false;
     let disabled = Boolean(opts.disabled);
@@ -2122,11 +2737,11 @@ function activate(ctx) {
         title,
         content: (container, hostSignal) => {
           const scope = lifetime3(parentSignal, hostSignal, ctx.signal);
-          const root = el3("div", "io-root io-dialog");
-          const heading = el3("h2", "io-dialog-heading", title);
-          const errEl = el3("p", "io-error");
+          const root = el4("div", "io-root io-dialog");
+          const heading = el4("h2", "io-dialog-heading", title);
+          const errEl = el4("p", "io-error");
           errEl.setAttribute("role", "alert");
-          const actions = el3("div", "io-actions");
+          const actions = el4("div", "io-actions");
           root.append(heading);
           container.append(root);
           const run = (fn) => async () => {
@@ -2134,7 +2749,7 @@ function activate(ctx) {
               errEl.textContent = "";
               await fn();
             } catch (cause) {
-              if (!scope.signal.aborted) errEl.textContent = errorMessage(cause);
+              if (!scope.signal.aborted) errEl.textContent = errorMessage2(cause);
             }
           };
           build({
@@ -2158,21 +2773,21 @@ function activate(ctx) {
   }
   function openDeckDialog(deck, signal, onCreated) {
     openFormDialog(deck ? "Pakli be\xE1ll\xEDt\xE1sai" : "\xDAj pakli l\xE9trehoz\xE1sa", signal, ({ root, actions, signal: ds, run, close }) => {
-      const nameWrap = el3("label", "io-field");
-      const nameInput = el3("input", "io-input");
+      const nameWrap = el4("label", "io-field");
+      const nameInput = el4("input", "io-input");
       nameInput.type = "text";
       nameInput.maxLength = 120;
       nameInput.placeholder = "Pl. F\xF6ldrajz \u2014 Eur\xF3pa";
       nameInput.value = deck?.name ?? "";
-      nameWrap.append(el3("span", "io-label", "Pakli neve"), nameInput);
-      const limitWrap = el3("label", "io-field");
-      const limitInput = el3("input", "io-input");
+      nameWrap.append(el4("span", "io-label", "Pakli neve"), nameInput);
+      const limitWrap = el4("label", "io-field");
+      const limitInput = el4("input", "io-input");
       limitInput.type = "number";
       limitInput.min = "0";
       limitInput.max = "10000";
       limitInput.step = "1";
       limitInput.value = String(deck?.newLimit ?? snapshot?.settings.defaultNewLimit ?? 20);
-      limitWrap.append(el3("span", "io-label", "Napi \xFAj k\xE1rtya limit"), limitInput);
+      limitWrap.append(el4("span", "io-label", "Napi \xFAj k\xE1rtya limit"), limitInput);
       root.append(nameWrap, limitWrap);
       mountHostButton(
         actions,
@@ -2213,7 +2828,7 @@ function activate(ctx) {
   function openDeleteDeckDialog(deck, signal) {
     openFormDialog("Pakli t\xF6rl\xE9se?", signal, ({ root, actions, signal: ds, run, close }) => {
       root.append(
-        el3(
+        el4(
           "p",
           "io-muted",
           `Biztosan t\xF6rl\xF6d a(z) \u201E${deck.name}\u201D paklit, az \xF6sszes benne l\xE9v\u0151 k\xE9pet \xE9s k\xE1rty\xE1t? A kor\xE1bbi ism\xE9tl\xE9si napl\xF3 megmarad.`
@@ -2236,7 +2851,7 @@ function activate(ctx) {
   function openDeleteNoteDialog(note, signal) {
     openFormDialog("K\xE1rtya t\xF6rl\xE9se?", signal, ({ root, actions, signal: ds, run, close }) => {
       root.append(
-        el3(
+        el4(
           "p",
           "io-muted",
           `Biztosan t\xF6rl\xF6d a(z) \u201E${note.title}\u201D k\xE1rty\xE1t \xE9s a hozz\xE1tartoz\xF3 k\xE9pf\xE1jlt? Az ism\xE9tl\xE9si statisztika megmarad.`
@@ -2259,15 +2874,15 @@ function activate(ctx) {
   function mountStudio(container, hostSignal) {
     const view = lifetime3(hostSignal, ctx.signal);
     const signal = view.signal;
-    const root = el3("div", "io-root io-studio");
-    const topBar = el3("div", "io-studio-topbar");
-    const titleGroup = el3("div", "io-title-group");
+    const root = el4("div", "io-root io-studio");
+    const topBar = el4("div", "io-studio-topbar");
+    const titleGroup = el4("div", "io-title-group");
     titleGroup.append(
-      el3("h1", "io-studio-heading", "K\xE9pkitakar\xE1s"),
-      el3("p", "io-muted", "SVG maszkszerkeszt\u0151 & FSRS-6 ism\xE9tl\xE9s")
+      el4("h1", "io-studio-heading", "K\xE9pkitakar\xE1s"),
+      el4("p", "io-muted", "SVG maszkszerkeszt\u0151 & FSRS-6 ism\xE9tl\xE9s")
     );
-    const primaryActions = el3("div", "io-actions");
-    const errorEl = el3("p", "io-error");
+    const primaryActions = el4("div", "io-actions");
+    const errorEl = el4("p", "io-error");
     errorEl.setAttribute("role", "alert");
     let selectedDeckId = null;
     let searchQuery = "";
@@ -2295,6 +2910,7 @@ function activate(ctx) {
               imageCache,
               decks: snapshot.decks,
               defaultDeckId: newDeckId,
+              aiSettings: snapshot.aiSettings,
               onSaved: (nextState) => publish(nextState)
             });
           }
@@ -2308,6 +2924,7 @@ function activate(ctx) {
         imageCache,
         decks: state.decks,
         defaultDeckId: selectedDeckId ?? state.decks[0]?.id,
+        aiSettings: state.aiSettings,
         onSaved: (nextState) => publish(nextState)
       });
     };
@@ -2320,8 +2937,36 @@ function activate(ctx) {
         imageCache,
         decks: snapshot.decks,
         existingNote: note,
+        aiSettings: snapshot.aiSettings,
         onSaved: (nextState) => publish(nextState)
       });
+    };
+    const openEditProposal = async (proposalId, state) => {
+      try {
+        const res = await ctx.call("get-proposal", { proposalId });
+        if (signal.aborted) return;
+        const latestState = snapshot ?? state;
+        if (res.proposal.status === "saved" && res.proposal.savedNoteId) {
+          const existing = latestState.notes.find((n) => n.id === res.proposal.savedNoteId);
+          if (existing) {
+            openEditNote(existing);
+            return;
+          }
+        }
+        activeSurface?.dispose();
+        activeSurface = openEditorSurface({
+          ctx,
+          parentSignal: signal,
+          imageCache,
+          decks: res.decks,
+          defaultDeckId: res.defaultDeckId ?? void 0,
+          initialProposal: res.proposal,
+          aiSettings: latestState.aiSettings,
+          onSaved: (nextState) => publish(nextState)
+        });
+      } catch (cause) {
+        if (!signal.aborted) errorEl.textContent = errorMessage2(cause);
+      }
     };
     const startReview = (mode, noteId) => {
       activeSurface?.dispose();
@@ -2335,6 +2980,19 @@ function activate(ctx) {
         onStateChanged: (nextState) => publish(nextState)
       });
     };
+    const consumeIntent = (intent, state) => {
+      if (signal.aborted) return;
+      if (intent.kind === "edit-proposal") {
+        void openEditProposal(intent.proposalId, state);
+      } else if (intent.kind === "edit-note") {
+        const note = state.notes.find((n) => n.id === intent.noteId);
+        if (note) openEditNote(note);
+        else errorEl.textContent = "A k\xE9rt k\xE1rtya nem tal\xE1lhat\xF3.";
+      } else if (intent.kind === "review-note") {
+        startReview(intent.mode, intent.noteId);
+      }
+    };
+    studioIntentConsumer = consumeIntent;
     const btnNewNote = mountHostButton(primaryActions, "\xDAj k\xE1rtya", openNewNote, signal, {
       variant: "default",
       icon: ICON_PLUS
@@ -2356,22 +3014,22 @@ function activate(ctx) {
       title: "FSRS-6 be\xE1ll\xEDt\xE1sok"
     });
     topBar.append(titleGroup, primaryActions);
-    const statsStrip = el3("section", "io-stats-strip");
+    const statsStrip = el4("section", "io-stats-strip");
     statsStrip.setAttribute("aria-label", "Statisztika");
-    const contentGrid = el3("div", "io-studio-grid");
-    const deckRail = el3("aside", "io-deck-rail");
-    const deckRailHeader = el3("div", "io-rail-header");
-    deckRailHeader.append(el3("h2", "io-section-title", "Paklik"));
+    const contentGrid = el4("div", "io-studio-grid");
+    const deckRail = el4("aside", "io-deck-rail");
+    const deckRailHeader = el4("div", "io-rail-header");
+    deckRailHeader.append(el4("h2", "io-section-title", "Paklik"));
     mountHostButton(deckRailHeader, "\xDAj pakli", () => openDeckDialog(null, signal), signal, {
       variant: "ghost",
       icon: ICON_PLUS,
       size: "xs"
     });
-    const deckList = el3("div", "io-deck-list");
+    const deckList = el4("div", "io-deck-list");
     deckRail.append(deckRailHeader, deckList);
-    const galleryPanel = el3("section", "io-gallery-panel");
-    const galleryBar = el3("div", "io-gallery-bar");
-    const searchInput = el3("input", "io-input io-search-input");
+    const galleryPanel = el4("section", "io-gallery-panel");
+    const galleryBar = el4("div", "io-gallery-bar");
+    const searchInput = el4("input", "io-input io-search-input");
     searchInput.type = "search";
     searchInput.placeholder = "Keres\xE9s k\xE1rty\xE1k k\xF6z\xF6tt\u2026";
     searchInput.setAttribute("aria-label", "Keres\xE9s k\xE1rty\xE1k k\xF6z\xF6tt");
@@ -2384,7 +3042,7 @@ function activate(ctx) {
       { signal }
     );
     galleryBar.append(searchInput);
-    const galleryGrid = el3("div", "io-gallery-grid");
+    const galleryGrid = el4("div", "io-gallery-grid");
     galleryPanel.append(galleryBar, galleryGrid);
     contentGrid.append(deckRail, galleryPanel);
     root.append(topBar, errorEl, statsStrip, contentGrid);
@@ -2398,29 +3056,29 @@ function activate(ctx) {
         ["\xD6sszes k\xE1rtya", String(stats.totalCards)],
         ["Sorozat", `${stats.streakDays} nap`]
       ];
-      const metricRow = el3("div", "io-metrics-row");
+      const metricRow = el4("div", "io-metrics-row");
       for (const [label, value] of cardsData) {
-        const box = el3("div", "io-metric-card");
-        box.append(el3("span", "io-metric-value", value), el3("span", "io-muted", label));
+        const box = el4("div", "io-metric-card");
+        box.append(el4("span", "io-metric-value", value), el4("span", "io-muted", label));
         metricRow.append(box);
       }
       const total = Math.max(1, stats.totalCards);
-      const bar = el3("div", "io-state-bar");
+      const bar = el4("div", "io-state-bar");
       const segments = [
         ["new", stats.stateCounts.new, "\xDAj"],
         ["learning", stats.stateCounts.learning, "Tanul\xE1s"],
         ["review", stats.stateCounts.review, "Ism\xE9tl\xE9s"],
         ["relearning", stats.stateCounts.relearning, "\xDAjratanul\xE1s"]
       ];
-      const legend = el3("ul", "io-state-legend");
+      const legend = el4("ul", "io-state-legend");
       for (const [key, count, label] of segments) {
         if (count > 0) {
-          const seg = el3("span", "io-state-seg");
+          const seg = el4("span", "io-state-seg");
           seg.setAttribute("data-state", key);
           seg.style.width = `${count / total * 100}%`;
           bar.append(seg);
         }
-        const li = el3("li", void 0, `${label}: ${count}`);
+        const li = el4("li", void 0, `${label}: ${count}`);
         li.setAttribute("data-state", key);
         legend.append(li);
       }
@@ -2434,11 +3092,11 @@ function activate(ctx) {
       deckRenderScope = lifetime3(signal);
       const deckSignal = deckRenderScope.signal;
       deckList.replaceChildren();
-      const allRow = el3("button", `io-deck-item${selectedDeckId === null ? " is-active" : ""}`);
+      const allRow = el4("button", `io-deck-item${selectedDeckId === null ? " is-active" : ""}`);
       allRow.type = "button";
       allRow.append(
-        el3("span", "io-deck-name", "\xD6sszes pakli"),
-        el3("span", "io-deck-pill", `${state.stats.totalDue} esed\xE9kes`)
+        el4("span", "io-deck-name", "\xD6sszes pakli"),
+        el4("span", "io-deck-pill", `${state.stats.totalDue} esed\xE9kes`)
       );
       allRow.addEventListener(
         "click",
@@ -2451,12 +3109,12 @@ function activate(ctx) {
       deckList.append(allRow);
       for (const deck of state.decks) {
         const ds = state.stats.byDeck[deck.id];
-        const row = el3("div", `io-deck-row${selectedDeckId === deck.id ? " is-active" : ""}`);
-        const selectBtn = el3("button", "io-deck-item");
+        const row = el4("div", `io-deck-row${selectedDeckId === deck.id ? " is-active" : ""}`);
+        const selectBtn = el4("button", "io-deck-item");
         selectBtn.type = "button";
         selectBtn.append(
-          el3("span", "io-deck-name", deck.name),
-          el3("span", "io-deck-pill", `${ds?.dueCount ?? 0} / ${ds?.totalCards ?? 0}`)
+          el4("span", "io-deck-name", deck.name),
+          el4("span", "io-deck-pill", `${ds?.dueCount ?? 0} / ${ds?.totalCards ?? 0}`)
         );
         selectBtn.addEventListener(
           "click",
@@ -2466,7 +3124,7 @@ function activate(ctx) {
           },
           { signal: deckSignal }
         );
-        const editBtn = el3("button", "io-icon-btn", "\u2699");
+        const editBtn = el4("button", "io-icon-btn", "\u2699");
         editBtn.type = "button";
         editBtn.title = `Pakli szerkeszt\xE9se: ${deck.name}`;
         editBtn.setAttribute("aria-label", `Pakli szerkeszt\xE9se: ${deck.name}`);
@@ -2498,10 +3156,10 @@ function activate(ctx) {
         return true;
       });
       if (filtered.length === 0) {
-        const empty = el3("div", "io-gallery-empty");
+        const empty = el4("div", "io-gallery-empty");
         empty.append(
-          el3("p", "io-empty-title", state.notes.length === 0 ? "M\xE9g nincs egyetlen k\xE9pkitakar\xE1s k\xE1rty\xE1d sem." : "Nincs tal\xE1lat a sz\u0171r\xE9sre."),
-          el3("p", "io-muted", "Kattints az \u201E\xDAj k\xE1rtya\u201D gombra, \xE9s t\xF6lts fel vagy illessz be (Ctrl+V) egy k\xE9pet!")
+          el4("p", "io-empty-title", state.notes.length === 0 ? "M\xE9g nincs egyetlen k\xE9pkitakar\xE1s k\xE1rty\xE1d sem." : "Nincs tal\xE1lat a sz\u0171r\xE9sre."),
+          el4("p", "io-muted", "Kattints az \u201E\xDAj k\xE1rtya\u201D gombra, \xE9s t\xF6lts fel vagy illessz be (Ctrl+V) egy k\xE9pet!")
         );
         galleryGrid.append(empty);
         return;
@@ -2512,9 +3170,9 @@ function activate(ctx) {
         cardsByNote.set(c.noteId, (cardsByNote.get(c.noteId) ?? 0) + 1);
       }
       for (const note of filtered) {
-        const cardEl = el3("article", "io-note-card");
-        const thumbWrap = el3("div", "io-note-thumb");
-        const img = el3("img", "io-note-thumb-img");
+        const cardEl = el4("article", "io-note-card");
+        const thumbWrap = el4("div", "io-note-thumb");
+        const img = el4("img", "io-note-thumb-img");
         img.alt = note.title;
         img.loading = "lazy";
         thumbWrap.append(img);
@@ -2527,23 +3185,23 @@ function activate(ctx) {
           img.src = acquired.url;
         }).catch(() => {
           if (!signal.aborted && gen === renderGeneration) {
-            thumbWrap.replaceChildren(el3("span", "io-muted", "K\xE9p nem el\xE9rhet\u0151"));
+            thumbWrap.replaceChildren(el4("span", "io-muted", "K\xE9p nem el\xE9rhet\u0151"));
           }
         });
-        const body = el3("div", "io-note-body");
-        const titleEl = el3("h3", "io-note-title", note.title);
+        const body = el4("div", "io-note-body");
+        const titleEl = el4("h3", "io-note-title", note.title);
         const cardCount = cardsByNote.get(note.id) ?? 0;
         const modeText = note.mode === "hide-all-guess-one" ? "Mindet takar" : "Egyet takar";
         const deckLabel = deckNameById.get(note.deckId) ?? "";
-        const meta = el3("p", "io-muted", `${deckLabel ? deckLabel + " \xB7 " : ""}${cardCount} k\xE1rtya \xB7 ${modeText}`);
-        const actions = el3("div", "io-note-actions");
-        const btnEdit = el3("button", "io-btn io-btn-sm", "Szerkeszt\xE9s");
+        const meta = el4("p", "io-muted", `${deckLabel ? deckLabel + " \xB7 " : ""}${cardCount} k\xE1rtya \xB7 ${modeText}`);
+        const actions = el4("div", "io-note-actions");
+        const btnEdit = el4("button", "io-btn io-btn-sm", "Szerkeszt\xE9s");
         btnEdit.type = "button";
         btnEdit.addEventListener("click", () => openEditNote(note), { signal: gallerySignal });
-        const btnPr = el3("button", "io-btn io-btn-sm", "Gyakorl\xE1s");
+        const btnPr = el4("button", "io-btn io-btn-sm", "Gyakorl\xE1s");
         btnPr.type = "button";
         btnPr.addEventListener("click", () => startReview("practice", note.id), { signal: gallerySignal });
-        const btnDel = el3("button", "io-btn io-btn-sm io-btn-danger", "T\xF6rl\xE9s");
+        const btnDel = el4("button", "io-btn io-btn-sm io-btn-danger", "T\xF6rl\xE9s");
         btnDel.type = "button";
         btnDel.addEventListener("click", () => openDeleteNoteDialog(note, signal), { signal: gallerySignal });
         actions.append(btnEdit, btnPr, btnDel);
@@ -2564,9 +3222,19 @@ function activate(ctx) {
         errorEl.textContent = err;
         return;
       }
-      if (state) renderStudio(state);
+      if (state) {
+        renderStudio(state);
+        if (pendingStudioIntent) {
+          const nextIntent = pendingStudioIntent;
+          pendingStudioIntent = null;
+          consumeIntent(nextIntent, state);
+        }
+      }
     }, signal);
     return () => {
+      if (studioIntentConsumer === consumeIntent) {
+        studioIntentConsumer = null;
+      }
       deckRenderScope?.abort();
       galleryRenderScope?.abort();
       view.abort();
@@ -2578,79 +3246,154 @@ function activate(ctx) {
   function mountSettings(container, hostSignal) {
     const scope = lifetime3(hostSignal, ctx.signal);
     const signal = scope.signal;
-    const root = el3("div", "io-root io-settings");
-    const fields = el3("div", "io-settings-fields");
-    const errorEl = el3("p", "io-error");
+    const root = el4("div", "io-root io-settings");
+    const fields = el4("div", "io-settings-fields");
+    const errorEl = el4("p", "io-error");
     errorEl.setAttribute("role", "alert");
     root.append(fields, errorEl);
     container.append(root);
     let rowsHandle = null;
+    let visionInfo = null;
+    let latestState = null;
     const showErr = (cause) => {
-      if (!signal.aborted) errorEl.textContent = errorMessage(cause);
+      if (!signal.aborted) errorEl.textContent = errorMessage2(cause);
+    };
+    const syncRows = (state) => {
+      if (signal.aborted) return;
+      const rows = buildRows(state);
+      if (!rowsHandle) {
+        rowsHandle = widget(
+          ctx.ui.mountSettingsRows(fields, { rows }, { signal }),
+          signal
+        );
+      } else {
+        rowsHandle.update({ rows });
+      }
     };
     const savePatch = async (patch) => {
       try {
         errorEl.textContent = "";
         const next = await ctx.call("save-settings", patch);
         if (signal.aborted) return;
+        latestState = next;
         publish(next);
-        rowsHandle?.update({ rows: buildRows(next.settings) });
+        syncRows(next);
       } catch (cause) {
         showErr(cause);
         throw cause;
       }
     };
-    const buildRows = (settings) => [
-      {
-        key: "retention",
-        label: "C\xE9lzott meg\u0151rz\xE9s (%)",
-        description: "FSRS-6 meg\u0151rz\xE9si c\xE9l (70\u201399%).",
-        type: "number",
-        min: 70,
-        max: 99,
-        step: 1,
-        value: Math.round(settings.retention * 100),
-        onChange: async (val) => savePatch({ retention: Number(val) / 100 })
-      },
-      {
-        key: "learningSteps",
-        label: "Tanul\xE1si l\xE9p\xE9sek (perc)",
-        description: "Szigor\xFAan n\xF6vekv\u0151 eg\xE9sz percek, pl. 1m 10m.",
-        type: "text",
-        value: settings.learningSteps.map((m) => `${m}m`).join(" "),
-        onChange: async (val) => savePatch({ learningSteps: parseStepsInput(String(val)) })
-      },
-      {
-        key: "relearningSteps",
-        label: "\xDAjratanul\xE1si l\xE9p\xE9sek (perc)",
-        description: "Elfelejtett k\xE1rty\xE1k \xFAjratanul\xE1si l\xE9p\xE9sei, pl. 10m.",
-        type: "text",
-        value: settings.relearningSteps.map((m) => `${m}m`).join(" "),
-        onChange: async (val) => savePatch({ relearningSteps: parseStepsInput(String(val)) })
-      },
-      {
-        key: "dayStart",
-        label: "Tanul\xE1si nap kezdete (\xF3ra)",
-        description: "0\u201323 \xF3ra k\xF6z\xF6tt (alap\xE9rtelmezett: 4).",
-        type: "number",
-        min: 0,
-        max: 23,
-        step: 1,
-        value: settings.dayStart,
-        onChange: async (val) => savePatch({ dayStart: Math.trunc(Number(val)) })
-      },
-      {
-        key: "defaultNewLimit",
-        label: "Alap\xE9rtelmezett napi \xFAj k\xE1rtya limit",
-        description: "\xDAj paklik alap\xE9rtelmezett napi \xFAj k\xE1rtya korl\xE1tja.",
-        type: "number",
-        min: 0,
-        max: 1e4,
-        step: 1,
-        value: settings.defaultNewLimit,
-        onChange: async (val) => savePatch({ defaultNewLimit: Math.trunc(Number(val)) })
+    const buildVisionOptions = (state) => {
+      const def = visionInfo?.activeDefault;
+      const autoLabel = def ? `Automatikus \u2014 ${def.source === "vision-slot" ? "Vision slot" : "Alap\xE9rtelmezett"} (${def.label})` : "Automatikus \u2014 Vision slot";
+      const opts = [{ value: "", label: autoLabel }];
+      const seen = /* @__PURE__ */ new Set([""]);
+      for (const m of visionInfo?.models ?? []) {
+        const key = `${m.provider}::${m.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        opts.push({ value: key, label: `${m.name} (${m.provider})` });
       }
-    ];
+      const saved = state.aiSettings.visionModel;
+      if (saved) {
+        const savedKey = `${saved.provider}::${saved.id}`;
+        if (!seen.has(savedKey)) {
+          opts.push({
+            value: savedKey,
+            label: `Mentett (nem el\xE9rhet\u0151): ${saved.provider}/${saved.id}`
+          });
+        }
+      }
+      return opts;
+    };
+    const buildRows = (state) => {
+      const { settings, aiSettings } = state;
+      const visionVal = aiSettings.visionModel ? `${aiSettings.visionModel.provider}::${aiSettings.visionModel.id}` : "";
+      return [
+        {
+          key: "visionModel",
+          label: "AI Vision modell (automatikus kitakar\xE1s)",
+          description: "Melyik k\xE9p\xE9rt\u0151 AI modell ismerje fel a feliratokat. Automatikus m\xF3dban a LearnHarness Vision slotj\xE1t haszn\xE1lja.",
+          type: "dropdown",
+          options: buildVisionOptions(state),
+          value: visionVal,
+          onChange: async (val) => {
+            const raw = String(val);
+            if (!raw) {
+              await savePatch({ aiSettings: { visionModel: null } });
+              return;
+            }
+            const sepIdx = raw.indexOf("::");
+            if (sepIdx <= 0) return;
+            const provider = raw.slice(0, sepIdx);
+            const id = raw.slice(sepIdx + 2);
+            await savePatch({ aiSettings: { visionModel: { provider, id } } });
+          }
+        },
+        {
+          key: "autoDetectOnPaste",
+          label: "Automatikus AI felismer\xE9s k\xE9p beilleszt\xE9sekor",
+          description: "\xDAj \xFCres k\xE1rtya k\xE9sz\xEDt\xE9sekor k\xE9p beilleszt\xE9se vagy felt\xF6lt\xE9se ut\xE1n azonnal elind\xEDtja az AI maszkfelismer\xE9st.",
+          type: "toggle",
+          value: aiSettings.autoDetectOnPaste,
+          onChange: async (val) => savePatch({ aiSettings: { autoDetectOnPaste: Boolean(val) } })
+        },
+        {
+          key: "retention",
+          label: "C\xE9lzott meg\u0151rz\xE9s (%)",
+          description: "FSRS-6 meg\u0151rz\xE9si c\xE9l (70\u201399%).",
+          type: "number",
+          min: 70,
+          max: 99,
+          step: 1,
+          value: Math.round(settings.retention * 100),
+          onChange: async (val) => savePatch({ retention: Number(val) / 100 })
+        },
+        {
+          key: "learningSteps",
+          label: "Tanul\xE1si l\xE9p\xE9sek (perc)",
+          description: "Szigor\xFAan n\xF6vekv\u0151 eg\xE9sz percek, pl. 1m 10m.",
+          type: "text",
+          value: settings.learningSteps.map((m) => `${m}m`).join(" "),
+          onChange: async (val) => savePatch({ learningSteps: parseStepsInput(String(val)) })
+        },
+        {
+          key: "relearningSteps",
+          label: "\xDAjratanul\xE1si l\xE9p\xE9sek (perc)",
+          description: "Elfelejtett k\xE1rty\xE1k \xFAjratanul\xE1si l\xE9p\xE9sei, pl. 10m.",
+          type: "text",
+          value: settings.relearningSteps.map((m) => `${m}m`).join(" "),
+          onChange: async (val) => savePatch({ relearningSteps: parseStepsInput(String(val)) })
+        },
+        {
+          key: "dayStart",
+          label: "Tanul\xE1si nap kezdete (\xF3ra)",
+          description: "0\u201323 \xF3ra k\xF6z\xF6tt (alap\xE9rtelmezett: 4).",
+          type: "number",
+          min: 0,
+          max: 23,
+          step: 1,
+          value: settings.dayStart,
+          onChange: async (val) => savePatch({ dayStart: Math.trunc(Number(val)) })
+        },
+        {
+          key: "defaultNewLimit",
+          label: "Alap\xE9rtelmezett napi \xFAj k\xE1rtya limit",
+          description: "\xDAj paklik alap\xE9rtelmezett napi \xFAj k\xE1rtya korl\xE1tja.",
+          type: "number",
+          min: 0,
+          max: 1e4,
+          step: 1,
+          value: settings.defaultNewLimit,
+          onChange: async (val) => savePatch({ defaultNewLimit: Math.trunc(Number(val)) })
+        }
+      ];
+    };
+    void ctx.call("list-vision-models").then((res) => {
+      if (signal.aborted) return;
+      visionInfo = res;
+      if (latestState) syncRows(latestState);
+    }).catch(() => void 0);
     observe((state, err) => {
       if (signal.aborted) return;
       if (err) {
@@ -2658,14 +3401,8 @@ function activate(ctx) {
         return;
       }
       if (!state) return;
-      if (!rowsHandle) {
-        rowsHandle = widget(
-          ctx.ui.mountSettingsRows(fields, { rows: buildRows(state.settings) }, { signal }),
-          signal
-        );
-      } else {
-        rowsHandle.update({ rows: buildRows(state.settings) });
-      }
+      latestState = state;
+      syncRows(state);
     }, signal);
     return () => {
       scope.abort();
@@ -2683,6 +3420,16 @@ function activate(ctx) {
   );
   registrations.push(ctx.placeAction({ id: "open-sidebar", actionId: "open", location: "sidebar" }));
   registrations.push(ctx.registerSettings(mountSettings));
+  registrations.push(
+    ctx.registerToolRenderer(
+      createProposalToolRenderer({
+        ctx,
+        imageCache,
+        openStudioWithIntent,
+        onStateUpdated: publish
+      })
+    )
+  );
   registrations.push(
     ctx.onNotification((event) => {
       if ((!event.pluginId || event.pluginId === ctx.manifest.id) && event.topic === "changed") {
