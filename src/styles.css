@@ -133,6 +133,18 @@
   display: none;
 }
 
+.io-status {
+  color: var(--io-green);
+  font-size: 13px;
+  margin: 6px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.io-status:empty {
+  display: none;
+}
+
 .io-input {
   display: block;
   width: 100%;

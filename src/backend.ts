@@ -5,6 +5,7 @@ import type {
   PluginLearningData,
 } from "learnharness-plugin-api";
 import { registerOcclusionAgentContributions } from "./agent-tools.ts";
+import { buildAnkiExportZip } from "./anki-export.ts";
 import { MAX_TITLE_LEN, syncNoteCards, validateMasks, validateNoteMetadata } from "./geometry.ts";
 import { resolveImageSource, type ResolveImageSourceInput } from "./image-sources.ts";
 import {
@@ -33,6 +34,7 @@ import type {
   DetectMasksInput,
   DetectMasksResult,
   DismissProposalResult,
+  ExportAnkiResult,
   FsrsSettings,
   GetProposalResult,
   GlobalStats,
@@ -1443,6 +1445,36 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
     return { proposal: updated };
   }
 
+  async function exportAnki(rawInput: unknown = {}): Promise<ExportAnkiResult> {
+    if (rawInput !== undefined && rawInput !== null && (typeof rawInput !== "object" || Array.isArray(rawInput))) {
+      throw new Error("Invalid input for export-anki");
+    }
+    const input = (rawInput ?? {}) as Record<string, unknown>;
+    let deckId: string | undefined;
+    if (input.deckId !== undefined && input.deckId !== null && input.deckId !== "") {
+      if (typeof input.deckId !== "string") {
+        throw new Error("Érvénytelen pakli azonosító.");
+      }
+      const trimmed = input.deckId.trim();
+      if (trimmed) deckId = trimmed;
+    }
+
+    const built = buildAnkiExportZip(store.getState(), dataDir, {
+      deckId,
+      now: new Date(clock()),
+    });
+
+    return {
+      filename: built.filename,
+      mime: "application/zip",
+      base64: Buffer.from(built.zipBytes).toString("base64"),
+      cardCount: built.cardCount,
+      noteCount: built.noteCount,
+      mediaCount: built.mediaCount,
+      bytes: built.zipBytes.byteLength,
+    };
+  }
+
   async function flushRemovals(): Promise<void> {
     await store.flushPendingImageRemovals();
   }
@@ -1467,6 +1499,7 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
     commitProposal,
     dismissProposal,
     regenerateProposal,
+    exportAnki,
     flushRemovals,
     abortAllDetections,
   };
@@ -1506,6 +1539,7 @@ export function activate(ctx: PluginBackendContext): () => void {
     ctx.handle("commit-proposal", (input) => service.commitProposal(input)),
     ctx.handle("dismiss-proposal", (input) => service.dismissProposal(input)),
     ctx.handle("regenerate-proposal", (input) => service.regenerateProposal(input)),
+    ctx.handle("export-anki", (input) => service.exportAnki(input)),
     registerOcclusionAgentContributions(ctx, service),
   ];
 

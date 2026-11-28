@@ -675,6 +675,19 @@ function syncNoteCards(oldNote, nextMasks, existingCards, deckId, now, noteId, i
   const nextCards = orderedKeys.map((k) => nextByKey.get(k));
   return { normalizedMasks, nextCards };
 }
+function getMaskVisibility(mask, activeTargetKey, mode, revealed, toggleAllHidden) {
+  const isTarget = getMaskTargetKey(mask) === activeTargetKey;
+  if (!revealed) {
+    if (toggleAllHidden) return "revealed-outline";
+    if (isTarget) return "target";
+    return mode === "hide-all-guess-one" ? "occluded" : "hidden";
+  }
+  if (toggleAllHidden) {
+    return isTarget ? "revealed-target" : "revealed-outline";
+  }
+  if (isTarget) return "revealed-target";
+  return mode === "hide-all-guess-one" ? "occluded" : "hidden";
+}
 
 // src/image-store.ts
 var import_node_crypto = __toESM(require("node:crypto"), 1);
@@ -965,6 +978,494 @@ function deleteImageFile(dataDir, imageId, ext) {
   }
 }
 
+// src/zip-writer.ts
+var MAX_EXPORT_ZIP_BYTES = 50 * 1024 * 1024;
+var MAX_ZIP32_BYTES = 4294967295;
+var ZIP_EOCD_BYTES = 22;
+var ZIP_ENTRY_FIXED_OVERHEAD = 30 + 46;
+var UTF8_FLAG = 2048;
+var STORE_METHOD = 0;
+var VERSION_MADE_BY_DOS = 20;
+var VERSION_NEEDED = 20;
+var EXTERNAL_ATTR_DOS = 0;
+var MAX_ZIP32_ENTRIES = 65535;
+var MAX_ENTRY_NAME_BYTES = 255;
+var DRIVE_PREFIX_RE = /^[A-Za-z]:/;
+var textEncoder = new TextEncoder();
+var crcTable = null;
+function getCrcTable() {
+  if (crcTable) return crcTable;
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 3988292384 ^ c >>> 1 : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  crcTable = table;
+  return table;
+}
+function crc32(bytes) {
+  const table = getCrcTable();
+  let crc = 4294967295;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = table[(crc ^ bytes[i]) & 255] ^ crc >>> 8;
+  }
+  return (crc ^ 4294967295) >>> 0;
+}
+function validateZipEntryName(name) {
+  if (typeof name !== "string" || name.length === 0) {
+    throw new Error("\xC9rv\xE9nytelen ZIP bejegyz\xE9sn\xE9v: \xFCres n\xE9v.");
+  }
+  if (DRIVE_PREFIX_RE.test(name)) {
+    throw new Error(`\xC9rv\xE9nytelen ZIP bejegyz\xE9sn\xE9v (meghajt\xF3-el\u0151tag tiltott): ${name}`);
+  }
+  if (name.includes("\\")) {
+    throw new Error(`\xC9rv\xE9nytelen ZIP bejegyz\xE9sn\xE9v (backslash tiltott): ${name}`);
+  }
+  for (let i = 0; i < name.length; i++) {
+    const code = name.charCodeAt(i);
+    if (code < 32 || code === 127) {
+      throw new Error("\xC9rv\xE9nytelen ZIP bejegyz\xE9sn\xE9v (vez\xE9rl\u0151karakter tiltott).");
+    }
+  }
+  const segments = name.split("/");
+  for (const seg of segments) {
+    if (seg.length === 0 || seg === "." || seg === "..") {
+      throw new Error(`\xC9rv\xE9nytelen ZIP \xFAtvonal-szegmens: ${name}`);
+    }
+  }
+  const encoded = textEncoder.encode(name);
+  if (encoded.byteLength === 0 || encoded.byteLength > MAX_ENTRY_NAME_BYTES) {
+    throw new Error(`A ZIP bejegyz\xE9sn\xE9v t\xFAl hossz\xFA (max ${MAX_ENTRY_NAME_BYTES} b\xE1jt): ${name}`);
+  }
+  return encoded;
+}
+function computeZipEntrySize(nameByteLength, dataByteLength) {
+  return ZIP_ENTRY_FIXED_OVERHEAD + 2 * nameByteLength + dataByteLength;
+}
+function encodeDosDateTime(date) {
+  const rawYear = date.getUTCFullYear();
+  const year = Math.min(2107, Math.max(1980, Number.isFinite(rawYear) ? rawYear : 1980));
+  const month = date.getUTCMonth() + 1;
+  const day = date.getUTCDate();
+  const hours = date.getUTCHours();
+  const minutes = date.getUTCMinutes();
+  const seconds = date.getUTCSeconds();
+  const dosTime = (hours & 31) << 11 | (minutes & 63) << 5 | seconds >> 1 & 31;
+  const dosDate = (year - 1980 & 127) << 9 | (month & 15) << 5 | day & 31;
+  return { dosTime, dosDate };
+}
+function buildZipStore(entries, options = {}) {
+  const rawMax = options.maxBytes ?? MAX_EXPORT_ZIP_BYTES;
+  if (typeof rawMax !== "number" || !Number.isFinite(rawMax) || rawMax <= 0) {
+    throw new Error("\xC9rv\xE9nytelen maxBytes korl\xE1t.");
+  }
+  const effectiveMaxBytes = Math.min(Math.floor(rawMax), MAX_ZIP32_BYTES);
+  if (entries.length > MAX_ZIP32_ENTRIES) {
+    throw new Error(`T\xFAl sok ZIP bejegyz\xE9s (max ${MAX_ZIP32_ENTRIES}).`);
+  }
+  const seenLower = /* @__PURE__ */ new Set();
+  const prepared = [];
+  let localSectionBytes = 0;
+  let centralDirBytes = 0;
+  for (const entry of entries) {
+    const nameBytes = validateZipEntryName(entry.name);
+    const lowerKey = entry.name.toLowerCase();
+    if (seenLower.has(lowerKey)) {
+      throw new Error(`Duplik\xE1lt ZIP bejegyz\xE9sn\xE9v: ${entry.name}`);
+    }
+    seenLower.add(lowerKey);
+    const data = entry.data;
+    const localOffset = localSectionBytes;
+    localSectionBytes += 30 + nameBytes.byteLength + data.byteLength;
+    centralDirBytes += 46 + nameBytes.byteLength;
+    if (localSectionBytes + centralDirBytes + ZIP_EOCD_BYTES > effectiveMaxBytes) {
+      const limitMiB = (effectiveMaxBytes / (1024 * 1024)).toFixed(1);
+      throw new Error(
+        `A ZIP csomag m\xE9rete meghaladja a megengedett korl\xE1tot (${limitMiB} MiB). Export\xE1lj kisebb paklikban!`
+      );
+    }
+    prepared.push({ nameBytes, data, crc: crc32(data), localOffset });
+  }
+  const totalBytes = localSectionBytes + centralDirBytes + ZIP_EOCD_BYTES;
+  if (totalBytes > effectiveMaxBytes) {
+    const limitMiB = (effectiveMaxBytes / (1024 * 1024)).toFixed(1);
+    throw new Error(
+      `A ZIP csomag m\xE9rete meghaladja a megengedett korl\xE1tot (${limitMiB} MiB). Export\xE1lj kisebb paklikban!`
+    );
+  }
+  const { dosTime, dosDate } = encodeDosDateTime(options.mtime ?? /* @__PURE__ */ new Date());
+  const out = new Uint8Array(totalBytes);
+  const view = new DataView(out.buffer);
+  let cursor = 0;
+  for (const item of prepared) {
+    const nameLen = item.nameBytes.byteLength;
+    const dataLen = item.data.byteLength;
+    view.setUint32(cursor, 67324752, true);
+    view.setUint16(cursor + 4, VERSION_NEEDED, true);
+    view.setUint16(cursor + 6, UTF8_FLAG, true);
+    view.setUint16(cursor + 8, STORE_METHOD, true);
+    view.setUint16(cursor + 10, dosTime, true);
+    view.setUint16(cursor + 12, dosDate, true);
+    view.setUint32(cursor + 14, item.crc, true);
+    view.setUint32(cursor + 18, dataLen, true);
+    view.setUint32(cursor + 22, dataLen, true);
+    view.setUint16(cursor + 26, nameLen, true);
+    view.setUint16(cursor + 28, 0, true);
+    cursor += 30;
+    out.set(item.nameBytes, cursor);
+    cursor += nameLen;
+    out.set(item.data, cursor);
+    cursor += dataLen;
+  }
+  const centralDirOffset = cursor;
+  for (const item of prepared) {
+    const nameLen = item.nameBytes.byteLength;
+    const dataLen = item.data.byteLength;
+    view.setUint32(cursor, 33639248, true);
+    view.setUint16(cursor + 4, VERSION_MADE_BY_DOS, true);
+    view.setUint16(cursor + 6, VERSION_NEEDED, true);
+    view.setUint16(cursor + 8, UTF8_FLAG, true);
+    view.setUint16(cursor + 10, STORE_METHOD, true);
+    view.setUint16(cursor + 12, dosTime, true);
+    view.setUint16(cursor + 14, dosDate, true);
+    view.setUint32(cursor + 16, item.crc, true);
+    view.setUint32(cursor + 20, dataLen, true);
+    view.setUint32(cursor + 24, dataLen, true);
+    view.setUint16(cursor + 28, nameLen, true);
+    view.setUint16(cursor + 30, 0, true);
+    view.setUint16(cursor + 32, 0, true);
+    view.setUint16(cursor + 34, 0, true);
+    view.setUint16(cursor + 36, 0, true);
+    view.setUint32(cursor + 38, EXTERNAL_ATTR_DOS, true);
+    view.setUint32(cursor + 42, item.localOffset, true);
+    cursor += 46;
+    out.set(item.nameBytes, cursor);
+    cursor += nameLen;
+  }
+  view.setUint32(cursor, 101010256, true);
+  view.setUint16(cursor + 4, 0, true);
+  view.setUint16(cursor + 6, 0, true);
+  view.setUint16(cursor + 8, prepared.length, true);
+  view.setUint16(cursor + 10, prepared.length, true);
+  view.setUint32(cursor + 12, centralDirBytes, true);
+  view.setUint32(cursor + 16, centralDirOffset, true);
+  view.setUint16(cursor + 20, 0, true);
+  return out;
+}
+
+// src/anki-export.ts
+var VALID_EXTS2 = /* @__PURE__ */ new Set(["png", "jpg", "webp", "gif"]);
+var WINDOWS_RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+var textEncoder2 = new TextEncoder();
+var ANKI_TSV_HEADERS = [
+  "#separator:tab",
+  "#html:true",
+  "#guid column:1",
+  "#deck column:4",
+  "#tags column:5"
+].join("\n");
+var README_ANKI_CONTENT = [
+  "K\xE9pkitakar\xE1s (Image Occlusion) \u2014 Anki import \xFAtmutat\xF3",
+  "=====================================================",
+  "",
+  "1. Csomagold ki ezt a ZIP f\xE1jlt.",
+  "2. M\xE1sold \xE1t a media/ mapp\xE1ban tal\xE1lhat\xF3 \xF6sszes k\xE9pf\xE1jlt (io_<uuid>.<ext>) az Anki profilod",
+  "   collection.media mapp\xE1j\xE1ba:",
+  "   - Windows: %APPDATA%\\Anki2\\<Profiln\xE9v>\\collection.media",
+  "   - macOS:   ~/Library/Application Support/Anki2/<Profiln\xE9v>/collection.media",
+  "   - Linux:   ~/.local/share/Anki2/<Profiln\xE9v>/collection.media",
+  "3. Az Anki asztali alkalmaz\xE1sban v\xE1laszd a F\xE1jl -> Import\xE1l\xE1s men\xFCpontot, majd nyisd meg az",
+  "   anki-import.tsv f\xE1jlt (tabul\xE1torral elv\xE1lasztott, HTML enged\xE9lyezve, Basic/Alap k\xE1rtyat\xEDpus).",
+  "",
+  "\xDAjraexport\xE1l\xE1sn\xE1l a stabil GUID (io_<cardId>) meg\u0151rzi a megl\xE9v\u0151 Anki k\xE1rty\xE1k \xFCtemez\xE9s\xE9t.",
+  ""
+].join("\n");
+function escapeHtml(raw) {
+  return raw.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function isAsciiDigit(ch) {
+  return ch !== void 0 && ch >= "0" && ch <= "9";
+}
+function isSpaceOrNewline(ch) {
+  return ch === " " || ch === "\n" || ch === "	";
+}
+function renderAnkiText(raw) {
+  if (!raw) return "";
+  const normalized = raw.replace(/\r\n?/g, "\n").replace(/\t/g, " ");
+  const escaped = escapeHtml(normalized);
+  const len = escaped.length;
+  let out = "";
+  let i = 0;
+  while (i < len) {
+    const ch = escaped[i];
+    if (ch === "\\" && escaped[i + 1] === "$") {
+      out += "$";
+      i += 2;
+      continue;
+    }
+    if (ch === "$" && escaped[i + 1] === "$") {
+      let j = i + 2;
+      let closeIdx = -1;
+      while (j < len) {
+        if (escaped[j] === "\\" && j + 1 < len) {
+          j += 2;
+          continue;
+        }
+        if (escaped[j] === "$" && escaped[j + 1] === "$") {
+          closeIdx = j;
+          break;
+        }
+        j += 1;
+      }
+      if (closeIdx !== -1) {
+        const inner = escaped.slice(i + 2, closeIdx);
+        if (inner.trim().length > 0) {
+          out += `\\[${inner.replace(/\n/g, " ")}\\]`;
+          i = closeIdx + 2;
+          continue;
+        }
+      }
+      out += "$$";
+      i += 2;
+      continue;
+    }
+    if (ch === "$") {
+      const next = escaped[i + 1];
+      if (next !== void 0 && !isSpaceOrNewline(next)) {
+        let j = i + 1;
+        let closeIdx = -1;
+        while (j < len) {
+          if (escaped[j] === "\\" && j + 1 < len) {
+            j += 2;
+            continue;
+          }
+          if (escaped[j] === "\n" && escaped[j + 1] === "\n") {
+            break;
+          }
+          if (escaped[j] === "$") {
+            if (escaped[j + 1] !== "$" && !isSpaceOrNewline(escaped[j - 1]) && !isAsciiDigit(escaped[j + 1])) {
+              closeIdx = j;
+            }
+            break;
+          }
+          j += 1;
+        }
+        if (closeIdx !== -1) {
+          const inner = escaped.slice(i + 1, closeIdx);
+          if (inner.length > 0) {
+            out += `\\(${inner.replace(/\n/g, " ")}\\)`;
+            i = closeIdx + 1;
+            continue;
+          }
+        }
+      }
+      out += "$";
+      i += 1;
+      continue;
+    }
+    if (ch === "\n") {
+      out += "<br>";
+      i += 1;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+function escapeTsvField(raw) {
+  const singleLine = raw.replace(/\r\n?/g, " ").replace(/[\n\t]/g, " ");
+  if (singleLine.includes('"') || singleLine.startsWith("#") || /^\s|\s$/.test(singleLine)) {
+    return `"${singleLine.replace(/"/g, '""')}"`;
+  }
+  return singleLine;
+}
+function sanitizeDeckName(name) {
+  const cleaned = name.replace(/[\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ").trim();
+  return cleaned || "\xC1ltal\xE1nos";
+}
+function fmtNum(value) {
+  if (!Number.isFinite(value)) return "0";
+  const rounded = Math.round(value * 100) / 100;
+  return Object.is(rounded, -0) ? "0" : String(rounded);
+}
+function sortMasks(masks) {
+  return [...masks].sort((a, b) => a.order - b.order || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+function renderSvgShapes(note, targetKey, revealed) {
+  const w = note.imageWidth;
+  const h = note.imageHeight;
+  const parts = [];
+  for (const mask of sortMasks(note.masks)) {
+    const state = getMaskVisibility(mask, targetKey, note.mode, revealed, false);
+    if (state === "hidden") continue;
+    let fill;
+    let stroke;
+    if (state === "target") {
+      fill = "rgba(249,115,22,0.92)";
+      stroke = "#ea580c";
+    } else if (state === "revealed-target") {
+      fill = "rgba(34,197,94,0.16)";
+      stroke = "#22c55e";
+    } else {
+      fill = "rgba(250,204,21,0.90)";
+      stroke = "#ca8a04";
+    }
+    if (mask.kind === "rect") {
+      const rx = mask.x * w;
+      const ry = mask.y * h;
+      const rw = mask.w * w;
+      const rh = mask.h * h;
+      const corner = Math.min(4, Math.min(rw, rh) * 0.12);
+      parts.push(
+        `<rect x="${fmtNum(rx)}" y="${fmtNum(ry)}" width="${fmtNum(rw)}" height="${fmtNum(rh)}" rx="${fmtNum(corner)}" fill="${fill}" stroke="${stroke}" stroke-width="2" vector-effect="non-scaling-stroke"/>`
+      );
+    } else {
+      const pts = mask.points.map((p) => `${fmtNum(p.x * w)},${fmtNum(p.y * h)}`).join(" ");
+      parts.push(
+        `<polygon points="${pts}" fill="${fill}" stroke="${stroke}" stroke-width="2" vector-effect="non-scaling-stroke"/>`
+      );
+    }
+  }
+  return parts.join("");
+}
+function renderCardHtml(note, card, revealed) {
+  const mediaFile = `io_${note.imageId}.${note.imageExt}`;
+  const titleHtml = note.title ? `<div style="font-weight:600;margin-bottom:8px">${renderAnkiText(note.title)}</div>` : "";
+  const shapes = renderSvgShapes(note, card.targetKey, revealed);
+  const stageHtml = `<div style="position:relative;display:inline-block;max-width:100%"><img src="${mediaFile}" style="display:block;max-width:100%;height:auto"><svg viewBox="0 0 ${fmtNum(note.imageWidth)} ${fmtNum(note.imageHeight)}" preserveAspectRatio="none" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none">${shapes}</svg></div>`;
+  if (!revealed) {
+    return `${titleHtml}${stageHtml}`;
+  }
+  const targetAnnotations = [];
+  for (const mask of sortMasks(note.masks)) {
+    if (getMaskTargetKey(mask) !== card.targetKey) continue;
+    const label = mask.label?.trim();
+    const maskNote = mask.note?.trim();
+    if (!label && !maskNote) continue;
+    const chunks = [];
+    if (label) chunks.push(`<strong>${renderAnkiText(label)}</strong>`);
+    if (maskNote) chunks.push(`<div>${renderAnkiText(maskNote)}</div>`);
+    targetAnnotations.push(`<div style="margin-top:6px">${chunks.join("")}</div>`);
+  }
+  const extraHtml = targetAnnotations.length > 0 ? `<div style="margin-top:8px">${targetAnnotations.join("")}</div>` : "";
+  return `${titleHtml}${stageHtml}${extraHtml}`;
+}
+function buildExportFilename(deckName) {
+  if (!deckName || !deckName.trim()) {
+    return "image-occlusion-osszes-pakli-anki.zip";
+  }
+  const slug = deckName.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60).replace(/-+$/g, "");
+  const safeSlug = !slug || WINDOWS_RESERVED_RE.test(slug) ? "pakli" : slug;
+  return `image-occlusion-${safeSlug}-anki.zip`;
+}
+function buildAnkiExportZip(state, dataDir, options = {}) {
+  const rawMax = options.maxZipBytes ?? MAX_EXPORT_ZIP_BYTES;
+  if (typeof rawMax !== "number" || !Number.isFinite(rawMax) || rawMax <= 0) {
+    throw new Error("\xC9rv\xE9nytelen export m\xE9retkorl\xE1t.");
+  }
+  const effectiveMaxBytes = Math.min(Math.floor(rawMax), MAX_ZIP32_BYTES);
+  const readImage = options.readImage ?? ((imageId, ext) => readOwnedImage(dataDir, imageId, ext));
+  const deckById = new Map(state.decks.map((d) => [d.id, d]));
+  const noteById = new Map(state.notes.map((n) => [n.id, n]));
+  let selectedDeck;
+  if (options.deckId !== void 0) {
+    selectedDeck = deckById.get(options.deckId);
+    if (!selectedDeck) {
+      throw new Error("A kiv\xE1lasztott pakli nem tal\xE1lhat\xF3.");
+    }
+  }
+  const validItems = [];
+  for (const card of state.cards) {
+    if (options.deckId && card.deckId !== options.deckId) continue;
+    const note = noteById.get(card.noteId);
+    if (!note) continue;
+    const deck = deckById.get(card.deckId);
+    if (!deck) continue;
+    validItems.push({ card, note, deck });
+  }
+  if (validItems.length === 0) {
+    throw new Error(
+      selectedDeck ? "Nincs export\xE1lhat\xF3 k\xE1rtya ebben a pakliban." : "Nincs export\xE1lhat\xF3 k\xE1rtya."
+    );
+  }
+  validItems.sort((a, b) => {
+    if (a.deck.createdAt !== b.deck.createdAt) return a.deck.createdAt - b.deck.createdAt;
+    if (a.note.createdAt !== b.note.createdAt) return a.note.createdAt - b.note.createdAt;
+    if (a.card.createdAt !== b.card.createdAt) return a.card.createdAt - b.card.createdAt;
+    return a.card.id < b.card.id ? -1 : a.card.id > b.card.id ? 1 : 0;
+  });
+  const rows = [ANKI_TSV_HEADERS];
+  const noteIds = /* @__PURE__ */ new Set();
+  const uniqueImages = [];
+  const seenImageIds = /* @__PURE__ */ new Set();
+  for (const { card, note, deck } of validItems) {
+    if (!UUID_RE.test(note.imageId) || !VALID_EXTS2.has(note.imageExt)) {
+      throw new Error("\xC9rv\xE9nytelen k\xE9p-azonos\xEDt\xF3 vagy kiterjeszt\xE9s az export\xE1l\xE1s sor\xE1n.");
+    }
+    noteIds.add(note.id);
+    if (!seenImageIds.has(note.imageId)) {
+      seenImageIds.add(note.imageId);
+      uniqueImages.push({ imageId: note.imageId, imageExt: note.imageExt });
+    }
+    const guid = `io_${card.id.replace(/[\x00-\x1f\x7f\t\r\n]/g, "")}`;
+    const front = renderCardHtml(note, card, false);
+    const back = renderCardHtml(note, card, true);
+    const deckCol = sanitizeDeckName(deck.name);
+    const modeTag = note.mode === "hide-all-guess-one" ? "io-hide-all" : "io-hide-one";
+    const tags = `image-occlusion ${modeTag}`;
+    rows.push(
+      [
+        escapeTsvField(guid),
+        escapeTsvField(front),
+        escapeTsvField(back),
+        escapeTsvField(deckCol),
+        escapeTsvField(tags)
+      ].join("	")
+    );
+  }
+  const tsvBytes = textEncoder2.encode(`${rows.join("\n")}
+`);
+  const readmeBytes = textEncoder2.encode(README_ANKI_CONTENT);
+  const entries = [
+    { name: "anki-import.tsv", data: tsvBytes },
+    { name: "README-ANKI.txt", data: readmeBytes }
+  ];
+  const limitMiB = (effectiveMaxBytes / (1024 * 1024)).toFixed(1);
+  let runningZipBytes = ZIP_EOCD_BYTES + computeZipEntrySize(textEncoder2.encode("anki-import.tsv").byteLength, tsvBytes.byteLength) + computeZipEntrySize(textEncoder2.encode("README-ANKI.txt").byteLength, readmeBytes.byteLength);
+  if (runningZipBytes > effectiveMaxBytes) {
+    throw new Error(
+      `Az Anki export m\xE9rete meghaladja a ${limitMiB} MiB korl\xE1tot. Export\xE1lj paklink\xE9nt!`
+    );
+  }
+  for (const img of uniqueImages) {
+    const imgBuf = readImage(img.imageId, img.imageExt);
+    const entryName = `media/io_${img.imageId}.${img.imageExt}`;
+    const entryBytes = computeZipEntrySize(textEncoder2.encode(entryName).byteLength, imgBuf.byteLength);
+    runningZipBytes += entryBytes;
+    if (runningZipBytes > effectiveMaxBytes) {
+      throw new Error(
+        `Az Anki export m\xE9rete meghaladja a ${limitMiB} MiB korl\xE1tot. Export\xE1lj paklink\xE9nt!`
+      );
+    }
+    entries.push({ name: entryName, data: imgBuf });
+  }
+  const zipBytes = buildZipStore(entries, {
+    maxBytes: effectiveMaxBytes,
+    mtime: options.now
+  });
+  return {
+    filename: buildExportFilename(selectedDeck?.name),
+    zipBytes,
+    cardCount: validItems.length,
+    noteCount: noteIds.size,
+    mediaCount: uniqueImages.length
+  };
+}
+
 // src/image-sources.ts
 var SNAPSHOT_ID_RE = /^[a-f0-9]{64}$/;
 function asObj(value) {
@@ -980,6 +1481,26 @@ function extractSnapshotIdFromDetails(details) {
   const nestedImage = asObj(obj.image);
   if (nestedImage && typeof nestedImage.snapshotId === "string" && SNAPSHOT_ID_RE.test(nestedImage.snapshotId)) {
     return nestedImage.snapshotId;
+  }
+  return null;
+}
+function extractSnapshotIdFromMessage(rawMsg, opts) {
+  const msg = asObj(rawMsg);
+  if (!msg) return null;
+  if (msg.role === "toolResult") {
+    if (opts.skipSelfTool && msg.toolName === "propose_image_occlusion") {
+      return null;
+    }
+    return extractSnapshotIdFromDetails(msg.details);
+  }
+  if (msg.role === "custom" && msg.customType === "subagent-steer") {
+    const details = asObj(msg.details);
+    const result = asObj(details?.result);
+    const image = asObj(result?.image);
+    if (image && typeof image.snapshotId === "string" && SNAPSHOT_ID_RE.test(image.snapshotId)) {
+      return image.snapshotId;
+    }
+    return null;
   }
   return null;
 }
@@ -1009,12 +1530,8 @@ function validateAndPackImage(base64, sourceKind) {
 function collectReferencedSnapshotIds(session) {
   const referenced = /* @__PURE__ */ new Set();
   for (const rawMsg of session.messages) {
-    const msg = asObj(rawMsg);
-    if (!msg) continue;
-    if (msg.role === "toolResult") {
-      const snapId = extractSnapshotIdFromDetails(msg.details);
-      if (snapId) referenced.add(snapId);
-    }
+    const snapId = extractSnapshotIdFromMessage(rawMsg, { skipSelfTool: false });
+    if (snapId) referenced.add(snapId);
   }
   return referenced;
 }
@@ -1068,12 +1585,14 @@ function resolveImageSource(learning, chatId, rawInput = {}) {
       if (inline) return validateAndPackImage(inline, "chat-inline");
       continue;
     }
+    if (msg.role === "toolResult" && msg.toolName === "propose_image_occlusion") {
+      continue;
+    }
+    const snapId = extractSnapshotIdFromMessage(msg, { skipSelfTool: true });
+    if (snapId && snapshots[snapId]?.data) {
+      return validateAndPackImage(snapshots[snapId].data, "chat-snapshot");
+    }
     if (msg.role === "toolResult") {
-      if (msg.toolName === "propose_image_occlusion") continue;
-      const snapId = extractSnapshotIdFromDetails(msg.details);
-      if (snapId && snapshots[snapId]?.data) {
-        return validateAndPackImage(snapshots[snapId].data, "chat-snapshot");
-      }
       const inline = extractLastInlineImageFromBlocks(msg.content);
       if (inline) return validateAndPackImage(inline, "chat-inline");
     }
@@ -2939,6 +3458,33 @@ function createBackendService(dataDir, options = {}) {
     notify();
     return { proposal: updated };
   }
+  async function exportAnki(rawInput = {}) {
+    if (rawInput !== void 0 && rawInput !== null && (typeof rawInput !== "object" || Array.isArray(rawInput))) {
+      throw new Error("Invalid input for export-anki");
+    }
+    const input = rawInput ?? {};
+    let deckId;
+    if (input.deckId !== void 0 && input.deckId !== null && input.deckId !== "") {
+      if (typeof input.deckId !== "string") {
+        throw new Error("\xC9rv\xE9nytelen pakli azonos\xEDt\xF3.");
+      }
+      const trimmed = input.deckId.trim();
+      if (trimmed) deckId = trimmed;
+    }
+    const built = buildAnkiExportZip(store.getState(), dataDir, {
+      deckId,
+      now: new Date(clock())
+    });
+    return {
+      filename: built.filename,
+      mime: "application/zip",
+      base64: Buffer.from(built.zipBytes).toString("base64"),
+      cardCount: built.cardCount,
+      noteCount: built.noteCount,
+      mediaCount: built.mediaCount,
+      bytes: built.zipBytes.byteLength
+    };
+  }
   async function flushRemovals() {
     await store.flushPendingImageRemovals();
   }
@@ -2962,6 +3508,7 @@ function createBackendService(dataDir, options = {}) {
     commitProposal,
     dismissProposal,
     regenerateProposal,
+    exportAnki,
     flushRemovals,
     abortAllDetections
   };
@@ -2997,6 +3544,7 @@ function activate(ctx) {
     ctx.handle("commit-proposal", (input) => service.commitProposal(input)),
     ctx.handle("dismiss-proposal", (input) => service.dismissProposal(input)),
     ctx.handle("regenerate-proposal", (input) => service.regenerateProposal(input)),
+    ctx.handle("export-anki", (input) => service.exportAnki(input)),
     registerOcclusionAgentContributions(ctx, service)
   ];
   const dispose = () => {

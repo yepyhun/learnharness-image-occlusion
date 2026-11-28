@@ -355,6 +355,20 @@ export interface PracticeQueueResult {
   items: PracticeQueueItem[];
 }
 
+export interface ExportAnkiInput {
+  deckId?: string;
+}
+
+export interface ExportAnkiResult {
+  filename: string;
+  mime: "application/zip";
+  base64: string;
+  cardCount: number;
+  noteCount: number;
+  mediaCount: number;
+  bytes: number;
+}
+
 export type MaskVisualState =
   | "target"
   | "occluded"

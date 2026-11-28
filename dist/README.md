@@ -1,9 +1,10 @@
-# Képkitakarás (Image Occlusion) v2.0.0 — LearnHarness Community Plugin
+# Képkitakarás (Image Occlusion) v2.1.0 — LearnHarness Community Plugin
 
 AI-vezérelt SVG képkitakarásos tanulókártya-bővítmény LearnHarness v0.7.0+ alkalmazáshoz, 0 külső runtime függőséggel és beépített FSRS-6 ütemezővel.
 
 ## Főbb funkciók
-- **AI automatikus kitakarás (Vision):** beépített `propose_image_occlusion` chat-eszköz és Stúdió szerkesztőbeli 1 kattintásos felirat-felismerés (térképek, műszaki rajzok, folyamatábrák), opcionális fókusz-utasítással, szerver-oldali megszakítással (`Mégse`) és 1 lépéses `Ctrl+Z` visszavonással.
+- **AI automatikus kitakarás (Vision):** beépített `propose_image_occlusion` chat-eszköz (támogatja a `show_image`, a `visual` subagent PDF-kivágások és a `Ctrl+V` chat-képek időrendi feloldását) és Stúdió szerkesztőbeli 1 kattintásos felirat-felismerés (térképek, műszaki rajzok, folyamatábrák), opcionális fókusz-utasítással, szerver-oldali megszakítással (`Mégse`) és 1 lépéses `Ctrl+Z` visszavonással.
+- **Stabil-GUID Anki export (.zip):** 1 kattintásos Anki csomag export (paklinként vagy az összes paklira) 0 külső függőséggel (`anki-import.tsv` + 1× deduplikált `media/` képek + `README-ANKI.txt`), SVG maszk-átfedéssel, HTML-escape + MathJax támogatással és `io_<cardId>` stabil GUID azonosítókkal.
 - **Interaktív chat-kártya:** élő előnézet a felismert maszkokkal, pakliválasztóval („+ Új pakli”), azonnali mentéssel, újragenerálással, elvetéssel és közvetlen Stúdió szerkesztés / gyakorlás átadással.
 - **Maszkszerkesztő:** téglalap (`R`), sokszög (`P`), kijelölés/mozgatás/átméretezés (`V`), pásztázás (`H`), csoportosítás (`G` / `U`), visszavonás/újra (`Ctrl+Z` / `Ctrl+Y`), jegyzet mező.
 - **Képbevitel:** vágólap (`Ctrl+V`), drag-and-drop és fájlválasztó (`PNG`, `JPEG`, `WebP`, `GIF`), kliensoldali `<= 2400px` átméretezéssel és opcionális automatikus AI felismeréssel beillesztéskor.

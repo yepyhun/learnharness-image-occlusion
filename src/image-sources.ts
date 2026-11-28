@@ -40,6 +40,33 @@ function extractSnapshotIdFromDetails(details: unknown): string | null {
   return null;
 }
 
+export function extractSnapshotIdFromMessage(
+  rawMsg: unknown,
+  opts: { skipSelfTool: boolean },
+): string | null {
+  const msg = asObj(rawMsg);
+  if (!msg) return null;
+
+  if (msg.role === "toolResult") {
+    if (opts.skipSelfTool && msg.toolName === "propose_image_occlusion") {
+      return null;
+    }
+    return extractSnapshotIdFromDetails(msg.details);
+  }
+
+  if (msg.role === "custom" && msg.customType === "subagent-steer") {
+    const details = asObj(msg.details);
+    const result = asObj(details?.result);
+    const image = asObj(result?.image);
+    if (image && typeof image.snapshotId === "string" && SNAPSHOT_ID_RE.test(image.snapshotId)) {
+      return image.snapshotId;
+    }
+    return null;
+  }
+
+  return null;
+}
+
 function extractLastInlineImageFromBlocks(blocks: unknown): string | null {
   if (!Array.isArray(blocks)) return null;
   for (let i = blocks.length - 1; i >= 0; i--) {
@@ -68,12 +95,8 @@ function validateAndPackImage(base64: string, sourceKind: ProposalSourceKind): R
 function collectReferencedSnapshotIds(session: ChatRecord): Set<string> {
   const referenced = new Set<string>();
   for (const rawMsg of session.messages) {
-    const msg = asObj(rawMsg);
-    if (!msg) continue;
-    if (msg.role === "toolResult") {
-      const snapId = extractSnapshotIdFromDetails(msg.details);
-      if (snapId) referenced.add(snapId);
-    }
+    const snapId = extractSnapshotIdFromMessage(rawMsg, { skipSelfTool: false });
+    if (snapId) referenced.add(snapId);
   }
   return referenced;
 }
@@ -149,12 +172,16 @@ export function resolveImageSource(
       continue;
     }
 
+    if (msg.role === "toolResult" && msg.toolName === "propose_image_occlusion") {
+      continue;
+    }
+
+    const snapId = extractSnapshotIdFromMessage(msg, { skipSelfTool: true });
+    if (snapId && snapshots[snapId]?.data) {
+      return validateAndPackImage(snapshots[snapId]!.data, "chat-snapshot");
+    }
+
     if (msg.role === "toolResult") {
-      if (msg.toolName === "propose_image_occlusion") continue;
-      const snapId = extractSnapshotIdFromDetails(msg.details);
-      if (snapId && snapshots[snapId]?.data) {
-        return validateAndPackImage(snapshots[snapId]!.data, "chat-snapshot");
-      }
       const inline = extractLastInlineImageFromBlocks(msg.content);
       if (inline) return validateAndPackImage(inline, "chat-inline");
     }

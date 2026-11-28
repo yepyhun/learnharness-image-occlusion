@@ -5,11 +5,20 @@ import type {
   PluginWidgetHandle,
 } from "learnharness-plugin-api";
 import { openEditorSurface } from "./editor.ts";
-import { ICON_OCCLUSION, ICON_PLAY, ICON_PLUS, ICON_PRACTICE, ICON_SETTINGS, ICON_TRASH } from "./icons.ts";
-import { ImageUrlCache, type AcquiredImageUrl } from "./image-client.ts";
+import {
+  ICON_DOWNLOAD,
+  ICON_OCCLUSION,
+  ICON_PLAY,
+  ICON_PLUS,
+  ICON_PRACTICE,
+  ICON_SETTINGS,
+  ICON_TRASH,
+} from "./icons.ts";
+import { base64ToBytes, ImageUrlCache, type AcquiredImageUrl } from "./image-client.ts";
 import { openReviewSurface } from "./review.ts";
 import { createProposalToolRenderer, type StudioIntent } from "./tool-card.ts";
 import type {
+  ExportAnkiResult,
   GetProposalResult,
   ListVisionModelsResult,
   OcclusionDeck,
@@ -375,6 +384,8 @@ export function activate(ctx: PluginFrontendContext): () => void {
     const primaryActions = el("div", "io-actions");
     const errorEl = el("p", "io-error");
     errorEl.setAttribute("role", "alert");
+    const statusEl = el("p", "io-status");
+    statusEl.setAttribute("role", "status");
 
     let selectedDeckId: string | null = null;
     let searchQuery = "";
@@ -492,6 +503,48 @@ export function activate(ctx: PluginFrontendContext): () => void {
     };
     studioIntentConsumer = consumeIntent;
 
+    const exportAnki = async () => {
+      errorEl.textContent = "";
+      statusEl.textContent = "";
+      try {
+        const res = await ctx.call<ExportAnkiResult>(
+          "export-anki",
+          selectedDeckId ? { deckId: selectedDeckId } : {},
+        );
+        if (signal.aborted) return;
+        const bytes = base64ToBytes(res.base64);
+        const blob = new Blob([bytes], { type: res.mime });
+        const url = URL.createObjectURL(blob);
+        let revoked = false;
+        const revoke = () => {
+          if (revoked) return;
+          revoked = true;
+          URL.revokeObjectURL(url);
+        };
+        const onAbort = () => {
+          window.clearTimeout(timer);
+          revoke();
+        };
+        const timer = window.setTimeout(() => {
+          signal.removeEventListener("abort", onAbort);
+          revoke();
+        }, 60_000);
+        signal.addEventListener("abort", onAbort, { once: true });
+
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = res.filename;
+        anchor.style.display = "none";
+        document.body.append(anchor);
+        anchor.click();
+        anchor.remove();
+
+        statusEl.textContent = `Anki export elkészült: ${res.filename} (${res.cardCount} kártya, ${res.mediaCount} kép). Másold a media/ mappa képeit az Anki collection.media mappájába, majd importáld az anki-import.tsv fájlt.`;
+      } catch (cause) {
+        if (!signal.aborted) errorEl.textContent = errorMessage(cause);
+      }
+    };
+
     const btnNewNote = mountHostButton(primaryActions, "Új kártya", openNewNote, signal, {
       variant: "default",
       icon: ICON_PLUS,
@@ -504,6 +557,11 @@ export function activate(ctx: PluginFrontendContext): () => void {
     const btnPractice = mountHostButton(primaryActions, "Gyakorlás", () => startReview("practice"), signal, {
       variant: "outline",
       icon: ICON_PRACTICE,
+      disabled: true,
+    });
+    const btnExportAnki = mountHostButton(primaryActions, "Anki export (.zip)", exportAnki, signal, {
+      variant: "outline",
+      icon: ICON_DOWNLOAD,
       disabled: true,
     });
     mountHostButton(primaryActions, "Beállítások", () => ctx.app.openSettings(), signal, {
@@ -553,7 +611,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
     galleryPanel.append(galleryBar, galleryGrid);
 
     contentGrid.append(deckRail, galleryPanel);
-    root.append(topBar, errorEl, statsStrip, contentGrid);
+    root.append(topBar, errorEl, statusEl, statsStrip, contentGrid);
     container.append(root);
 
     function renderStats(state: StateSnapshot): void {
@@ -662,6 +720,9 @@ export function activate(ctx: PluginFrontendContext): () => void {
         disabled: activeDue === 0,
       });
       btnPractice.update({
+        disabled: activeTotal === 0,
+      });
+      btnExportAnki.update({
         disabled: activeTotal === 0,
       });
       btnNewNote.update({ disabled: false });

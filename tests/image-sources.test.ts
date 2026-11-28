@@ -238,4 +238,191 @@ describe("EARS-03: Binary image dimensions, in-turn show_image priority & 0 File
       /snapshotId|érvénytelen/i,
     );
   });
+
+  it("B2 direction 1: treats persisted visual subagent-steer snapshot as referenced so newer Ctrl+V inline image wins", () => {
+    const oldVisualPng = makePngBuffer(640, 480).toString("base64");
+    const newerCtrlVPng = makePngBuffer(1024, 768).toString("base64");
+    const visualSnapId = crypto.createHash("sha256").update("old-visual-crop").digest("hex");
+
+    const session: ChatRecord = {
+      id: "chat-b2-dir1",
+      title: "B2 1. irány",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:10:00.000Z",
+      messages: [
+        {
+          id: "m1",
+          role: "custom",
+          customType: "subagent-steer",
+          content: "Visual crop ready",
+          display: true,
+          details: {
+            jobId: "job-1",
+            agentType: "visual",
+            result: {
+              image: {
+                snapshotId: visualSnapId,
+                mimeType: "image/png",
+                width: 640,
+                height: 480,
+              },
+            },
+          },
+          timestamp: 1000,
+        },
+        {
+          id: "m2",
+          role: "user",
+          content: [
+            { type: "text", text: "Új beillesztett kép" },
+            { type: "image", data: newerCtrlVPng, mimeType: "image/png" },
+          ],
+          timestamp: 2000,
+        },
+      ] as ChatRecord["messages"],
+      imageSnapshots: {
+        [visualSnapId]: { mimeType: "image/png", data: oldVisualPng, width: 640, height: 480 },
+      },
+    };
+
+    const resolved = resolveImageSource(makeLearning(session), "chat-b2-dir1", {
+      source: "latest_chat_image",
+    });
+    assert.equal(resolved.sourceKind, "chat-inline");
+    assert.equal(resolved.width, 1024);
+    assert.equal(resolved.height, 768);
+    assert.equal(resolved.base64, newerCtrlVPng);
+  });
+
+  it("B2 direction 2: picks newer persisted visual subagent-steer snapshot over older Ctrl+V inline image", () => {
+    const oldCtrlVPng = makePngBuffer(400, 300).toString("base64");
+    const newerVisualPng = makePngBuffer(1100, 800).toString("base64");
+    const visualSnapId = crypto.createHash("sha256").update("newer-visual-crop").digest("hex");
+
+    const session: ChatRecord = {
+      id: "chat-b2-dir2",
+      title: "B2 2. irány",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:10:00.000Z",
+      messages: [
+        {
+          id: "m1",
+          role: "user",
+          content: [{ type: "image", data: oldCtrlVPng, mimeType: "image/png" }],
+          timestamp: 1000,
+        },
+        {
+          id: "m2",
+          role: "custom",
+          customType: "subagent-steer",
+          content: "Visual crop ready",
+          display: true,
+          details: {
+            jobId: "job-2",
+            agentType: "visual",
+            result: {
+              image: {
+                snapshotId: visualSnapId,
+                mimeType: "image/png",
+                width: 1100,
+                height: 800,
+              },
+            },
+          },
+          timestamp: 2000,
+        },
+      ] as ChatRecord["messages"],
+      imageSnapshots: {
+        [visualSnapId]: { mimeType: "image/png", data: newerVisualPng, width: 1100, height: 800 },
+      },
+    };
+
+    const resolved = resolveImageSource(makeLearning(session), "chat-b2-dir2", {
+      source: "latest_chat_image",
+    });
+    assert.equal(resolved.sourceKind, "chat-snapshot");
+    assert.equal(resolved.width, 1100);
+    assert.equal(resolved.height, 800);
+    assert.equal(resolved.base64, newerVisualPng);
+  });
+
+  it("B2 edge cases: preserves unreferenced in-turn visual priority and safely skips subagent-abort / missing snapshot", () => {
+    const olderCtrlVPng = makePngBuffer(320, 240).toString("base64");
+    const inTurnVisualPng = makePngBuffer(1280, 960).toString("base64");
+    const missingSnapId = crypto.createHash("sha256").update("deleted-snap").digest("hex");
+    const inTurnSnapId = crypto.createHash("sha256").update("in-turn-visual").digest("hex");
+
+    // Case A: subagent-steer with missing snapshot + subagent-abort -> safely falls back to older user image
+    const fallbackSession: ChatRecord = {
+      id: "chat-b2-fallback",
+      title: "B2 fallback",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:10:00.000Z",
+      messages: [
+        {
+          id: "m1",
+          role: "user",
+          content: [{ type: "image", data: olderCtrlVPng, mimeType: "image/png" }],
+          timestamp: 1000,
+        },
+        {
+          id: "m2",
+          role: "custom",
+          customType: "subagent-steer",
+          content: "Missing snapshot",
+          display: true,
+          details: {
+            jobId: "job-3",
+            result: { image: { snapshotId: missingSnapId } },
+          },
+          timestamp: 2000,
+        },
+        {
+          id: "m3",
+          role: "custom",
+          customType: "subagent-abort",
+          content: "Aborted",
+          display: true,
+          details: { jobId: "job-4", reason: "cancelled" },
+          timestamp: 3000,
+        },
+      ] as ChatRecord["messages"],
+      imageSnapshots: {},
+    };
+
+    const fallbackResolved = resolveImageSource(makeLearning(fallbackSession), "chat-b2-fallback", {
+      source: "latest_chat_image",
+    });
+    assert.equal(fallbackResolved.sourceKind, "chat-inline");
+    assert.equal(fallbackResolved.width, 320);
+    assert.equal(fallbackResolved.height, 240);
+    assert.equal(fallbackResolved.base64, olderCtrlVPng);
+
+    // Case B: unreferenced in-turn visual snapshot still wins via Step 2
+    const inTurnSession: ChatRecord = {
+      id: "chat-b2-inturn",
+      title: "B2 in-turn",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:10:00.000Z",
+      messages: [
+        {
+          id: "m1",
+          role: "user",
+          content: [{ type: "image", data: olderCtrlVPng, mimeType: "image/png" }],
+          timestamp: 1000,
+        },
+      ] as ChatRecord["messages"],
+      imageSnapshots: {
+        [inTurnSnapId]: { mimeType: "image/png", data: inTurnVisualPng, width: 1280, height: 960 },
+      },
+    };
+
+    const inTurnResolved = resolveImageSource(makeLearning(inTurnSession), "chat-b2-inturn", {
+      source: "latest_chat_image",
+    });
+    assert.equal(inTurnResolved.sourceKind, "chat-snapshot");
+    assert.equal(inTurnResolved.width, 1280);
+    assert.equal(inTurnResolved.height, 960);
+    assert.equal(inTurnResolved.base64, inTurnVisualPng);
+  });
 });

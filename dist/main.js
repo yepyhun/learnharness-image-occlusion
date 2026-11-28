@@ -470,6 +470,7 @@ var ICON_PRACTICE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" 
 var ICON_TRASH = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/></svg>';
 var ICON_SETTINGS = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c0 .66.39 1.26 1 1.51.17.07.35.1.54.1H21a2 2 0 0 1 0 4h-.09c-.66 0-1.26.39-1.51 1Z"/></svg>';
 var ICON_SPARKLES = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3Z"/><path d="M19 3v3M20.5 4.5h-3M5 17v3M6.5 18.5h-3"/></svg>';
+var ICON_DOWNLOAD = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
 
 // src/svg-stage.ts
 var SVG_NS = "http://www.w3.org/2000/svg";
@@ -2884,6 +2885,8 @@ function activate(ctx) {
     const primaryActions = el4("div", "io-actions");
     const errorEl = el4("p", "io-error");
     errorEl.setAttribute("role", "alert");
+    const statusEl = el4("p", "io-status");
+    statusEl.setAttribute("role", "status");
     let selectedDeckId = null;
     let searchQuery = "";
     let activeSurface = null;
@@ -2993,6 +2996,45 @@ function activate(ctx) {
       }
     };
     studioIntentConsumer = consumeIntent;
+    const exportAnki = async () => {
+      errorEl.textContent = "";
+      statusEl.textContent = "";
+      try {
+        const res = await ctx.call(
+          "export-anki",
+          selectedDeckId ? { deckId: selectedDeckId } : {}
+        );
+        if (signal.aborted) return;
+        const bytes = base64ToBytes(res.base64);
+        const blob = new Blob([bytes], { type: res.mime });
+        const url = URL.createObjectURL(blob);
+        let revoked = false;
+        const revoke = () => {
+          if (revoked) return;
+          revoked = true;
+          URL.revokeObjectURL(url);
+        };
+        const onAbort = () => {
+          window.clearTimeout(timer);
+          revoke();
+        };
+        const timer = window.setTimeout(() => {
+          signal.removeEventListener("abort", onAbort);
+          revoke();
+        }, 6e4);
+        signal.addEventListener("abort", onAbort, { once: true });
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = res.filename;
+        anchor.style.display = "none";
+        document.body.append(anchor);
+        anchor.click();
+        anchor.remove();
+        statusEl.textContent = `Anki export elk\xE9sz\xFClt: ${res.filename} (${res.cardCount} k\xE1rtya, ${res.mediaCount} k\xE9p). M\xE1sold a media/ mappa k\xE9peit az Anki collection.media mapp\xE1j\xE1ba, majd import\xE1ld az anki-import.tsv f\xE1jlt.`;
+      } catch (cause) {
+        if (!signal.aborted) errorEl.textContent = errorMessage2(cause);
+      }
+    };
     const btnNewNote = mountHostButton(primaryActions, "\xDAj k\xE1rtya", openNewNote, signal, {
       variant: "default",
       icon: ICON_PLUS
@@ -3005,6 +3047,11 @@ function activate(ctx) {
     const btnPractice = mountHostButton(primaryActions, "Gyakorl\xE1s", () => startReview("practice"), signal, {
       variant: "outline",
       icon: ICON_PRACTICE,
+      disabled: true
+    });
+    const btnExportAnki = mountHostButton(primaryActions, "Anki export (.zip)", exportAnki, signal, {
+      variant: "outline",
+      icon: ICON_DOWNLOAD,
       disabled: true
     });
     mountHostButton(primaryActions, "Be\xE1ll\xEDt\xE1sok", () => ctx.app.openSettings(), signal, {
@@ -3045,7 +3092,7 @@ function activate(ctx) {
     const galleryGrid = el4("div", "io-gallery-grid");
     galleryPanel.append(galleryBar, galleryGrid);
     contentGrid.append(deckRail, galleryPanel);
-    root.append(topBar, errorEl, statsStrip, contentGrid);
+    root.append(topBar, errorEl, statusEl, statsStrip, contentGrid);
     container.append(root);
     function renderStats(state) {
       const { stats } = state;
@@ -3139,6 +3186,9 @@ function activate(ctx) {
         disabled: activeDue === 0
       });
       btnPractice.update({
+        disabled: activeTotal === 0
+      });
+      btnExportAnki.update({
         disabled: activeTotal === 0
       });
       btnNewNote.update({ disabled: false });
