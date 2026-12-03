@@ -88,6 +88,72 @@ export const IMPORT_BATCH_MAX_ITEMS = 10;
 export const IMPORT_BATCH_MAX_TOTAL_BYTES = 12 * 1024 * 1024;
 const IMPORT_BATCH_MAX_RAW_BASE64 = 17_000_000;
 
+function recognitionFieldsEqual(
+  a: readonly RecognitionField[] | undefined,
+  b: readonly RecognitionField[] | undefined,
+): boolean {
+  const left = a ?? [];
+  const right = b ?? [];
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) {
+    if (left[i]!.label !== right[i]!.label || left[i]!.value !== right[i]!.value) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function computeNoteMetadataUpdate(
+  existingNote: OcclusionNote,
+  item: { title: string; recognitionFields: RecognitionField[]; rawNote?: string },
+): {
+  title: string;
+  note: string | undefined;
+  recognitionFields: RecognitionField[] | undefined;
+  changed: boolean;
+} {
+  const existingMode = resolveCardMode(existingNote.cardMode);
+  const nextRecognitionFields =
+    existingMode === "recognition" && item.recognitionFields.length > 0
+      ? item.recognitionFields
+      : undefined;
+  const nextNote =
+    existingMode === "recognition" && !nextRecognitionFields && !item.rawNote
+      ? item.title
+      : item.rawNote;
+
+  const changed =
+    existingNote.title !== item.title ||
+    (existingNote.note ?? undefined) !== (nextNote ?? undefined) ||
+    !recognitionFieldsEqual(existingNote.recognitionFields, nextRecognitionFields);
+
+  return {
+    title: item.title,
+    note: nextNote,
+    recognitionFields: nextRecognitionFields,
+    changed,
+  };
+}
+
+function applyNoteMetadataUpdate(
+  existingNote: OcclusionNote,
+  update: { title: string; note: string | undefined; recognitionFields: RecognitionField[] | undefined },
+  updatedAt: number,
+): void {
+  existingNote.title = update.title;
+  if (update.note !== undefined) {
+    existingNote.note = update.note;
+  } else {
+    delete existingNote.note;
+  }
+  if (update.recognitionFields !== undefined) {
+    existingNote.recognitionFields = update.recognitionFields.map((f) => ({ ...f }));
+  } else {
+    delete existingNote.recognitionFields;
+  }
+  existingNote.updatedAt = updatedAt;
+}
+
 function validateOptionalExternalKey(raw: unknown): string | undefined {
   if (raw === undefined || raw === null || raw === "") return undefined;
   if (typeof raw !== "string") {
@@ -1537,6 +1603,10 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
   async function importBatch(rawInput: unknown): Promise<ImportBatchResult> {
     const input = asRecord(rawInput, "cards.importBatch") as unknown as ImportBatchInput;
     const cardMode: CardMode = resolveCardMode(input.cardMode ?? "recognition");
+    if (input.updateExisting !== undefined && typeof input.updateExisting !== "boolean") {
+      throw new Error("Az updateExisting mező csak logikai (boolean) érték lehet.");
+    }
+    const updateExisting = input.updateExisting === true;
 
     const explicitDeckId =
       typeof input.deckId === "string" && input.deckId.trim() ? input.deckId.trim() : undefined;
@@ -1569,11 +1639,11 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
       preResolvedDeck = preState.decks[0];
     }
 
-    const existingExternalKeys = new Set<string>();
+    const existingNotesByKey = new Map<string, OcclusionNote>();
     if (preResolvedDeck) {
       for (const n of preState.notes) {
-        if (n.deckId === preResolvedDeck.id && n.externalKey) {
-          existingExternalKeys.add(n.externalKey);
+        if (n.deckId === preResolvedDeck.id && n.externalKey && !existingNotesByKey.has(n.externalKey)) {
+          existingNotesByKey.set(n.externalKey, n);
         }
       }
     }
@@ -1588,12 +1658,24 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
       masks: OcclusionMask[];
       recognitionFields: RecognitionField[];
       note?: string;
+      rawNote?: string;
     }
+
+    type PlannedBatchOp =
+      | { kind: "create"; item: ValidatedBatchItem; createIndex: number }
+      | {
+          kind: "update";
+          externalKey: string;
+          title: string;
+          recognitionFields: RecognitionField[];
+          rawNote?: string;
+        };
 
     let rawBase64Sum = 0;
     let totalDecodedBytes = 0;
     const seenBatchKeys = new Set<string>();
     const toCreate: ValidatedBatchItem[] = [];
+    const plannedOps: PlannedBatchOp[] = [];
     let preSkippedCount = 0;
 
     // Validate ALL items strictly BEFORE writing a single file to disk
@@ -1680,8 +1762,8 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
           ? meta.title
           : recContent.note;
 
-      // Idempotent externalKey deduplication (against existing deck + within this batch)
-      if (externalKey && (existingExternalKeys.has(externalKey) || seenBatchKeys.has(externalKey))) {
+      // Intra-batch duplicate externalKey is always skipped
+      if (externalKey && seenBatchKeys.has(externalKey)) {
         preSkippedCount += 1;
         continue;
       }
@@ -1689,7 +1771,34 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
         seenBatchKeys.add(externalKey);
       }
 
-      toCreate.push({
+      // Existing externalKey in target deck: skip or plan in-place metadata refresh (0 new image files)
+      const existingNote = externalKey ? existingNotesByKey.get(externalKey) : undefined;
+      if (existingNote) {
+        if (!updateExisting) {
+          preSkippedCount += 1;
+          continue;
+        }
+        const diff = computeNoteMetadataUpdate(existingNote, {
+          title: meta.title,
+          recognitionFields: recContent.recognitionFields,
+          ...(recContent.note !== undefined ? { rawNote: recContent.note } : {}),
+        });
+        if (!diff.changed) {
+          preSkippedCount += 1;
+          continue;
+        }
+        plannedOps.push({
+          kind: "update",
+          externalKey: externalKey!,
+          title: meta.title,
+          recognitionFields: recContent.recognitionFields,
+          ...(recContent.note !== undefined ? { rawNote: recContent.note } : {}),
+        });
+        continue;
+      }
+
+      const createIndex = toCreate.length;
+      const validatedItem: ValidatedBatchItem = {
         ...(externalKey !== undefined ? { externalKey } : {}),
         title: meta.title,
         dataBase64,
@@ -1699,20 +1808,24 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
         masks,
         recognitionFields: recContent.recognitionFields,
         ...(effectiveNote !== undefined ? { note: effectiveNote } : {}),
-      });
+        ...(recContent.note !== undefined ? { rawNote: recContent.note } : {}),
+      };
+      toCreate.push(validatedItem);
+      plannedOps.push({ kind: "create", item: validatedItem, createIndex });
     }
 
-    // Fast-path idempotent return when all items are already present in an existing deck
-    if (toCreate.length === 0 && preResolvedDeck) {
+    // Fast-path idempotent return when all items are skipped / unchanged in an existing deck (0 disk writes)
+    if (plannedOps.length === 0 && preResolvedDeck) {
       return {
         deckId: preResolvedDeck.id,
         createdCount: 0,
+        updatedCount: 0,
         skippedCount: preSkippedCount,
         cardIds: [],
       };
     }
 
-    // Write image files atomically with full rollback on any failure
+    // Write image files atomically ONLY for newly created items, with full rollback on any failure
     const writtenImages: Array<{ imageId: string; ext: ImageExt; mime: ImageMime }> = [];
     try {
       for (const item of toCreate) {
@@ -1728,6 +1841,7 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
     const now = clock();
     let resolvedDeckId = "";
     let createdCount = 0;
+    let updatedCount = 0;
     let skippedCount = preSkippedCount;
     const cardIds: string[] = [];
     const unusedWritten: Array<{ imageId: string; ext: ImageExt }> = [];
@@ -1766,28 +1880,66 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
         }
 
         resolvedDeckId = targetDeck.id;
-        const draftKeys = new Set<string>();
+        const draftNotesByKey = new Map<string, OcclusionNote>();
         for (const n of draft.notes) {
-          if (n.deckId === targetDeck.id && n.externalKey) {
-            draftKeys.add(n.externalKey);
+          if (n.deckId === targetDeck.id && n.externalKey && !draftNotesByKey.has(n.externalKey)) {
+            draftNotesByKey.set(n.externalKey, n);
           }
         }
 
-        for (let i = 0; i < toCreate.length; i++) {
-          const item = toCreate[i]!;
-          const img = writtenImages[i]!;
-          // Re-check inside serialized transaction to eliminate TOCTOU duplicate creation
-          if (item.externalKey && draftKeys.has(item.externalKey)) {
-            skippedCount += 1;
-            unusedWritten.push({ imageId: img.imageId, ext: img.ext });
+        for (let opIdx = 0; opIdx < plannedOps.length; opIdx++) {
+          const op = plannedOps[opIdx]!;
+          const itemNow = now + opIdx;
+
+          if (op.kind === "update") {
+            const existingNote = draftNotesByKey.get(op.externalKey);
+            if (!existingNote) {
+              skippedCount += 1;
+              continue;
+            }
+            const diff = computeNoteMetadataUpdate(existingNote, op);
+            if (!diff.changed) {
+              skippedCount += 1;
+              continue;
+            }
+            applyNoteMetadataUpdate(existingNote, diff, itemNow);
+            updatedCount += 1;
+            for (const card of draft.cards) {
+              if (card.noteId === existingNote.id) {
+                cardIds.push(card.id);
+              }
+            }
             continue;
           }
-          if (item.externalKey) {
-            draftKeys.add(item.externalKey);
+
+          const item = op.item;
+          const img = writtenImages[op.createIndex]!;
+          // Re-check inside serialized transaction to eliminate TOCTOU duplicate creation
+          const existingInDraft = item.externalKey ? draftNotesByKey.get(item.externalKey) : undefined;
+          if (existingInDraft) {
+            unusedWritten.push({ imageId: img.imageId, ext: img.ext });
+            if (updateExisting) {
+              const diff = computeNoteMetadataUpdate(existingInDraft, {
+                title: item.title,
+                recognitionFields: item.recognitionFields,
+                ...(item.rawNote !== undefined ? { rawNote: item.rawNote } : {}),
+              });
+              if (diff.changed) {
+                applyNoteMetadataUpdate(existingInDraft, diff, itemNow);
+                updatedCount += 1;
+                for (const card of draft.cards) {
+                  if (card.noteId === existingInDraft.id) {
+                    cardIds.push(card.id);
+                  }
+                }
+                continue;
+              }
+            }
+            skippedCount += 1;
+            continue;
           }
 
           const noteId = crypto.randomUUID();
-          const itemNow = now + i;
           const synced = syncNoteCards(null, item.masks, [], targetDeck.id, itemNow, noteId, undefined, cardMode);
 
           const nextNote: OcclusionNote = {
@@ -1812,6 +1964,9 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
           };
 
           draft.notes.push(nextNote);
+          if (item.externalKey) {
+            draftNotesByKey.set(item.externalKey, nextNote);
+          }
           draft.cards.push(...synced.nextCards);
           createdCount += 1;
           for (const card of synced.nextCards) {
@@ -1830,13 +1985,14 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
       deleteImageFile(dataDir, img.imageId, img.ext);
     }
 
-    if (createdCount > 0) {
+    if (createdCount > 0 || updatedCount > 0) {
       notify();
     }
 
     return {
       deckId: resolvedDeckId,
       createdCount,
+      updatedCount,
       skippedCount,
       cardIds,
     };

@@ -2484,6 +2484,43 @@ var IMPORT_BATCH_MIN_ITEMS = 1;
 var IMPORT_BATCH_MAX_ITEMS = 10;
 var IMPORT_BATCH_MAX_TOTAL_BYTES = 12 * 1024 * 1024;
 var IMPORT_BATCH_MAX_RAW_BASE64 = 17e6;
+function recognitionFieldsEqual(a, b) {
+  const left = a ?? [];
+  const right = b ?? [];
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) {
+    if (left[i].label !== right[i].label || left[i].value !== right[i].value) {
+      return false;
+    }
+  }
+  return true;
+}
+function computeNoteMetadataUpdate(existingNote, item) {
+  const existingMode = resolveCardMode(existingNote.cardMode);
+  const nextRecognitionFields = existingMode === "recognition" && item.recognitionFields.length > 0 ? item.recognitionFields : void 0;
+  const nextNote = existingMode === "recognition" && !nextRecognitionFields && !item.rawNote ? item.title : item.rawNote;
+  const changed = existingNote.title !== item.title || (existingNote.note ?? void 0) !== (nextNote ?? void 0) || !recognitionFieldsEqual(existingNote.recognitionFields, nextRecognitionFields);
+  return {
+    title: item.title,
+    note: nextNote,
+    recognitionFields: nextRecognitionFields,
+    changed
+  };
+}
+function applyNoteMetadataUpdate(existingNote, update, updatedAt) {
+  existingNote.title = update.title;
+  if (update.note !== void 0) {
+    existingNote.note = update.note;
+  } else {
+    delete existingNote.note;
+  }
+  if (update.recognitionFields !== void 0) {
+    existingNote.recognitionFields = update.recognitionFields.map((f) => ({ ...f }));
+  } else {
+    delete existingNote.recognitionFields;
+  }
+  existingNote.updatedAt = updatedAt;
+}
 function validateOptionalExternalKey(raw) {
   if (raw === void 0 || raw === null || raw === "") return void 0;
   if (typeof raw !== "string") {
@@ -3647,6 +3684,10 @@ function createBackendService(dataDir, options = {}) {
   async function importBatch(rawInput) {
     const input = asRecord(rawInput, "cards.importBatch");
     const cardMode = resolveCardMode(input.cardMode ?? "recognition");
+    if (input.updateExisting !== void 0 && typeof input.updateExisting !== "boolean") {
+      throw new Error("Az updateExisting mez\u0151 csak logikai (boolean) \xE9rt\xE9k lehet.");
+    }
+    const updateExisting = input.updateExisting === true;
     const explicitDeckId = typeof input.deckId === "string" && input.deckId.trim() ? input.deckId.trim() : void 0;
     const explicitDeckName = typeof input.deckName === "string" && input.deckName.trim() ? validateDeckName(input.deckName) : void 0;
     if (!Array.isArray(input.items)) {
@@ -3670,11 +3711,11 @@ function createBackendService(dataDir, options = {}) {
     } else {
       preResolvedDeck = preState.decks[0];
     }
-    const existingExternalKeys = /* @__PURE__ */ new Set();
+    const existingNotesByKey = /* @__PURE__ */ new Map();
     if (preResolvedDeck) {
       for (const n of preState.notes) {
-        if (n.deckId === preResolvedDeck.id && n.externalKey) {
-          existingExternalKeys.add(n.externalKey);
+        if (n.deckId === preResolvedDeck.id && n.externalKey && !existingNotesByKey.has(n.externalKey)) {
+          existingNotesByKey.set(n.externalKey, n);
         }
       }
     }
@@ -3682,6 +3723,7 @@ function createBackendService(dataDir, options = {}) {
     let totalDecodedBytes = 0;
     const seenBatchKeys = /* @__PURE__ */ new Set();
     const toCreate = [];
+    const plannedOps = [];
     let preSkippedCount = 0;
     for (let i = 0; i < input.items.length; i++) {
       const itemObj = asRecord(input.items[i], `cards.importBatch.items[${i}]`);
@@ -3743,14 +3785,39 @@ function createBackendService(dataDir, options = {}) {
         allowEmpty: true
       });
       const effectiveNote = cardMode === "recognition" && recContent.recognitionFields.length === 0 && !recContent.note ? meta.title : recContent.note;
-      if (externalKey && (existingExternalKeys.has(externalKey) || seenBatchKeys.has(externalKey))) {
+      if (externalKey && seenBatchKeys.has(externalKey)) {
         preSkippedCount += 1;
         continue;
       }
       if (externalKey) {
         seenBatchKeys.add(externalKey);
       }
-      toCreate.push({
+      const existingNote = externalKey ? existingNotesByKey.get(externalKey) : void 0;
+      if (existingNote) {
+        if (!updateExisting) {
+          preSkippedCount += 1;
+          continue;
+        }
+        const diff = computeNoteMetadataUpdate(existingNote, {
+          title: meta.title,
+          recognitionFields: recContent.recognitionFields,
+          ...recContent.note !== void 0 ? { rawNote: recContent.note } : {}
+        });
+        if (!diff.changed) {
+          preSkippedCount += 1;
+          continue;
+        }
+        plannedOps.push({
+          kind: "update",
+          externalKey,
+          title: meta.title,
+          recognitionFields: recContent.recognitionFields,
+          ...recContent.note !== void 0 ? { rawNote: recContent.note } : {}
+        });
+        continue;
+      }
+      const createIndex = toCreate.length;
+      const validatedItem = {
         ...externalKey !== void 0 ? { externalKey } : {},
         title: meta.title,
         dataBase64,
@@ -3759,13 +3826,17 @@ function createBackendService(dataDir, options = {}) {
         mode: itemMode,
         masks,
         recognitionFields: recContent.recognitionFields,
-        ...effectiveNote !== void 0 ? { note: effectiveNote } : {}
-      });
+        ...effectiveNote !== void 0 ? { note: effectiveNote } : {},
+        ...recContent.note !== void 0 ? { rawNote: recContent.note } : {}
+      };
+      toCreate.push(validatedItem);
+      plannedOps.push({ kind: "create", item: validatedItem, createIndex });
     }
-    if (toCreate.length === 0 && preResolvedDeck) {
+    if (plannedOps.length === 0 && preResolvedDeck) {
       return {
         deckId: preResolvedDeck.id,
         createdCount: 0,
+        updatedCount: 0,
         skippedCount: preSkippedCount,
         cardIds: []
       };
@@ -3784,6 +3855,7 @@ function createBackendService(dataDir, options = {}) {
     const now = clock();
     let resolvedDeckId = "";
     let createdCount = 0;
+    let updatedCount = 0;
     let skippedCount = preSkippedCount;
     const cardIds = [];
     const unusedWritten = [];
@@ -3820,25 +3892,61 @@ function createBackendService(dataDir, options = {}) {
           }
         }
         resolvedDeckId = targetDeck.id;
-        const draftKeys = /* @__PURE__ */ new Set();
+        const draftNotesByKey = /* @__PURE__ */ new Map();
         for (const n of draft.notes) {
-          if (n.deckId === targetDeck.id && n.externalKey) {
-            draftKeys.add(n.externalKey);
+          if (n.deckId === targetDeck.id && n.externalKey && !draftNotesByKey.has(n.externalKey)) {
+            draftNotesByKey.set(n.externalKey, n);
           }
         }
-        for (let i = 0; i < toCreate.length; i++) {
-          const item = toCreate[i];
-          const img = writtenImages[i];
-          if (item.externalKey && draftKeys.has(item.externalKey)) {
-            skippedCount += 1;
-            unusedWritten.push({ imageId: img.imageId, ext: img.ext });
+        for (let opIdx = 0; opIdx < plannedOps.length; opIdx++) {
+          const op = plannedOps[opIdx];
+          const itemNow = now + opIdx;
+          if (op.kind === "update") {
+            const existingNote = draftNotesByKey.get(op.externalKey);
+            if (!existingNote) {
+              skippedCount += 1;
+              continue;
+            }
+            const diff = computeNoteMetadataUpdate(existingNote, op);
+            if (!diff.changed) {
+              skippedCount += 1;
+              continue;
+            }
+            applyNoteMetadataUpdate(existingNote, diff, itemNow);
+            updatedCount += 1;
+            for (const card of draft.cards) {
+              if (card.noteId === existingNote.id) {
+                cardIds.push(card.id);
+              }
+            }
             continue;
           }
-          if (item.externalKey) {
-            draftKeys.add(item.externalKey);
+          const item = op.item;
+          const img = writtenImages[op.createIndex];
+          const existingInDraft = item.externalKey ? draftNotesByKey.get(item.externalKey) : void 0;
+          if (existingInDraft) {
+            unusedWritten.push({ imageId: img.imageId, ext: img.ext });
+            if (updateExisting) {
+              const diff = computeNoteMetadataUpdate(existingInDraft, {
+                title: item.title,
+                recognitionFields: item.recognitionFields,
+                ...item.rawNote !== void 0 ? { rawNote: item.rawNote } : {}
+              });
+              if (diff.changed) {
+                applyNoteMetadataUpdate(existingInDraft, diff, itemNow);
+                updatedCount += 1;
+                for (const card of draft.cards) {
+                  if (card.noteId === existingInDraft.id) {
+                    cardIds.push(card.id);
+                  }
+                }
+                continue;
+              }
+            }
+            skippedCount += 1;
+            continue;
           }
           const noteId = import_node_crypto3.default.randomUUID();
-          const itemNow = now + i;
           const synced = syncNoteCards(null, item.masks, [], targetDeck.id, itemNow, noteId, void 0, cardMode);
           const nextNote = {
             id: noteId,
@@ -3859,6 +3967,9 @@ function createBackendService(dataDir, options = {}) {
             updatedAt: itemNow
           };
           draft.notes.push(nextNote);
+          if (item.externalKey) {
+            draftNotesByKey.set(item.externalKey, nextNote);
+          }
           draft.cards.push(...synced.nextCards);
           createdCount += 1;
           for (const card of synced.nextCards) {
@@ -3875,12 +3986,13 @@ function createBackendService(dataDir, options = {}) {
     for (const img of unusedWritten) {
       deleteImageFile(dataDir, img.imageId, img.ext);
     }
-    if (createdCount > 0) {
+    if (createdCount > 0 || updatedCount > 0) {
       notify();
     }
     return {
       deckId: resolvedDeckId,
       createdCount,
+      updatedCount,
       skippedCount,
       cardIds
     };

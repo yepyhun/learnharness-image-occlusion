@@ -251,12 +251,14 @@ export interface ImportBatchInput {
   deckId?: string;
   deckName?: string;
   cardMode?: CardMode;
+  updateExisting?: boolean;
   items: ImportBatchItemInput[];
 }
 
 export interface ImportBatchResult {
   deckId: string;
   createdCount: number;
+  updatedCount: number;
   skippedCount: number;
   cardIds: string[];
 }

@@ -741,4 +741,334 @@ describe("Phase 2B-4: cards.importBatch limits, magic-byte/MIME validation, roll
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("supports updateExisting: true in-place metadata refresh with 100% FSRS-6 schedule preservation, 0 new images, and no-op skip", async () => {
+    const dir = mkTmpDir();
+    try {
+      let now = Date.UTC(2026, 4, 15, 12, 0, 0);
+      let changeCount = 0;
+      let notifyCount = 0;
+      const realStore = new JsonStore(dir);
+      const origChange = realStore.change.bind(realStore);
+      realStore.change = async <T>(mutator: (draft: StoreState) => T): Promise<T> => {
+        changeCount += 1;
+        return origChange(mutator);
+      };
+
+      const svc = createBackendService(dir, {
+        clock: () => now,
+        store: realStore,
+        onChanged: () => {
+          notifyCount += 1;
+        },
+      });
+
+      // Initial import of FIG01 with truncated/fallback back content
+      const initRes = await svc.importBatch({
+        deckName: "Ábra Teszt Pakli",
+        cardMode: "recognition",
+        items: [
+          {
+            externalKey: "FIG01",
+            title: "Ábra 1",
+            mimeType: "image/png",
+            dataBase64: PNG_BASE64,
+          },
+        ],
+      });
+      assert.equal(initRes.createdCount, 1);
+      assert.equal(initRes.updatedCount, 0);
+      assert.equal(initRes.skippedCount, 0);
+      assert.equal(initRes.cardIds.length, 1);
+
+      const deckId = initRes.deckId;
+      const fig01CardId = initRes.cardIds[0]!;
+      const imagesDir = path.join(dir, "images");
+      const initialImageFiles = fs.readdirSync(imagesDir).sort();
+      assert.equal(initialImageFiles.length, 1);
+
+      // Train FIG01 via FSRS-6 review lifecycle so schedule has non-zero stability, difficulty, reps, state
+      const ticket1 = await svc.nextReview({ deckId });
+      assert.ok(ticket1.item);
+      await svc.rateCard({
+        cardId: fig01CardId,
+        rating: 3,
+        requestId: "req-upd-1",
+        ticketId: ticket1.item.ticketId,
+      });
+      now += 15 * 60 * 1000;
+      const ticket2 = await svc.nextReview({ deckId });
+      assert.ok(ticket2.item);
+      await svc.rateCard({
+        cardId: fig01CardId,
+        rating: 4,
+        requestId: "req-upd-2",
+        ticketId: ticket2.item.ticketId,
+      });
+
+      const beforeSnap = await svc.getState();
+      const beforeNote = beforeSnap.notes.find((n) => n.externalKey === "FIG01")!;
+      const beforeCard = beforeSnap.cards.find((c) => c.id === fig01CardId)!;
+      assert.equal(beforeCard.schedule.reps, 2);
+      assert.equal(beforeCard.schedule.state, 2);
+      assert.ok(beforeCard.schedule.stability > 0);
+      assert.ok(beforeCard.schedule.difficulty > 0);
+      assert.ok(beforeCard.schedule.last_review !== null);
+      const savedSchedule = structuredClone(beforeCard.schedule);
+
+      // 1) Default (omitted updateExisting) and explicit updateExisting: false must keep skip behavior unchanged
+      const skipDefault = await svc.importBatch({
+        deckId,
+        cardMode: "recognition",
+        items: [
+          {
+            externalKey: "FIG01",
+            title: "Ábra 1 — NEM szabad felülírni",
+            mimeType: "image/png",
+            dataBase64: PNG_BASE64,
+            recognitionFields: [{ label: "Módszer / kontextus", value: "Nem menthető default módban" }],
+            note: "Ne változzon",
+          },
+        ],
+      });
+      assert.equal(skipDefault.createdCount, 0);
+      assert.equal(skipDefault.updatedCount, 0);
+      assert.equal(skipDefault.skippedCount, 1);
+      assert.deepEqual(skipDefault.cardIds, []);
+
+      const skipExplicitFalse = await svc.importBatch({
+        deckId,
+        cardMode: "recognition",
+        updateExisting: false,
+        items: [
+          {
+            externalKey: "FIG01",
+            title: "Ábra 1 — false mód",
+            mimeType: "image/png",
+            dataBase64: PNG_BASE64,
+            note: "Ne változzon false módban",
+          },
+        ],
+      });
+      assert.equal(skipExplicitFalse.createdCount, 0);
+      assert.equal(skipExplicitFalse.updatedCount, 0);
+      assert.equal(skipExplicitFalse.skippedCount, 1);
+      assert.deepEqual(skipExplicitFalse.cardIds, []);
+
+      const afterSkipSnap = await svc.getState();
+      assert.equal(afterSkipSnap.notes.find((n) => n.id === beforeNote.id)!.title, "Ábra 1");
+
+      // 2) updateExisting: true updates FIG01 in-place (0 new image for FIG01) AND creates new FIG02 in same batch
+      now += 60_000;
+      const longValue = "Részletes leírás ".repeat(45).trim(); // > 700 chars
+      const richFields = [
+        { label: "Módszer / kontextus", value: "Optikai mintaelemzés (40x)" },
+        { label: "Fő komponensek", value: longValue },
+        { label: "Rétegződés", value: "Külső és belső sáv elkülönül" },
+        { label: "Jellegzetes mintázat", value: "Szabályos rácsos elrendezés" },
+        { label: "Összehasonlítás", value: "Kontrasztos határvonal" },
+        { label: "Összefoglaló pont", value: "Ábra 1 kulcsazonosítói" },
+      ];
+      const notifyBeforeUpdate = notifyCount;
+      const updateRes = await svc.importBatch({
+        deckId,
+        cardMode: "recognition",
+        updateExisting: true,
+        items: [
+          {
+            externalKey: "FIG01",
+            title: "Ábra 1 — teljes leírás",
+            mimeType: "image/jpeg",
+            dataBase64: JPEG_BASE64,
+            recognitionFields: richFields,
+            note: "Kibővített háttérjegyzet az 1. ábrához.",
+          },
+          {
+            externalKey: "FIG02",
+            title: "Ábra 2 — új elem",
+            mimeType: "image/gif",
+            dataBase64: GIF_BASE64,
+            recognitionFields: [{ label: "Módszer / kontextus", value: "Szkennelés" }],
+          },
+        ],
+      });
+
+      assert.equal(updateRes.deckId, deckId);
+      assert.equal(updateRes.updatedCount, 1);
+      assert.equal(updateRes.createdCount, 1);
+      assert.equal(updateRes.skippedCount, 0);
+      assert.equal(updateRes.cardIds.length, 2);
+      assert.equal(updateRes.cardIds[0], fig01CardId);
+      assert.ok(notifyCount > notifyBeforeUpdate);
+
+      const afterUpdateSnap = await svc.getState();
+      assert.equal(afterUpdateSnap.notes.length, 2);
+      assert.equal(afterUpdateSnap.cards.length, 2);
+
+      const updatedNote = afterUpdateSnap.notes.find((n) => n.externalKey === "FIG01")!;
+      assert.equal(updatedNote.id, beforeNote.id);
+      assert.equal(updatedNote.imageId, beforeNote.imageId);
+      assert.equal(updatedNote.imageExt, beforeNote.imageExt);
+      assert.equal(updatedNote.imageMime, beforeNote.imageMime);
+      assert.deepEqual(updatedNote.masks, beforeNote.masks);
+      assert.equal(updatedNote.createdAt, beforeNote.createdAt);
+      assert.ok(updatedNote.updatedAt > beforeNote.updatedAt);
+      assert.equal(updatedNote.title, "Ábra 1 — teljes leírás");
+      assert.equal(updatedNote.note, "Kibővített háttérjegyzet az 1. ábrához.");
+      assert.deepEqual(updatedNote.recognitionFields, richFields);
+
+      // 100% FSRS-6 schedule preservation
+      const updatedCard = afterUpdateSnap.cards.find((c) => c.id === fig01CardId)!;
+      assert.deepEqual(updatedCard.schedule, savedSchedule);
+
+      // Only 1 new image file written (for FIG02), 0 new image files for FIG01
+      const afterUpdateImageFiles = fs.readdirSync(imagesDir).sort();
+      assert.equal(afterUpdateImageFiles.length, 2);
+      assert.ok(afterUpdateImageFiles.includes(initialImageFiles[0]!));
+
+      // 3) Identical re-import with updateExisting: true -> skippedCount: 1, updatedCount: 0, 0 store writes & 0 image writes
+      now += 60_000;
+      const changesBeforeNoop = changeCount;
+      const notifyBeforeNoop = notifyCount;
+      const revisionBeforeNoop = afterUpdateSnap.revision;
+      const updatedAtBeforeNoop = updatedNote.updatedAt;
+
+      const noopRes = await svc.importBatch({
+        deckId,
+        cardMode: "recognition",
+        updateExisting: true,
+        items: [
+          {
+            externalKey: "FIG01",
+            title: "Ábra 1 — teljes leírás",
+            mimeType: "image/png",
+            dataBase64: PNG_BASE64,
+            recognitionFields: richFields,
+            note: "Kibővített háttérjegyzet az 1. ábrához.",
+          },
+        ],
+      });
+      assert.equal(noopRes.createdCount, 0);
+      assert.equal(noopRes.updatedCount, 0);
+      assert.equal(noopRes.skippedCount, 1);
+      assert.deepEqual(noopRes.cardIds, []);
+      assert.equal(changeCount, changesBeforeNoop, "No-op updateExisting must perform 0 store writes");
+      assert.equal(notifyCount, notifyBeforeNoop, "No-op updateExisting must not emit changed event");
+      assert.equal(fs.readdirSync(imagesDir).length, 2, "No-op updateExisting must write 0 image files");
+      const afterNoopSnap = await svc.getState();
+      assert.equal(afterNoopSnap.revision, revisionBeforeNoop);
+      assert.equal(afterNoopSnap.notes.find((n) => n.id === beforeNote.id)!.updatedAt, updatedAtBeforeNoop);
+
+      // 4) Validation errors on updateExisting: true reject cleanly with 0 mutations
+      await assert.rejects(
+        () =>
+          svc.importBatch({
+            deckId,
+            cardMode: "recognition",
+            updateExisting: "yes" as unknown as boolean,
+            items: [{ externalKey: "FIG01", title: "Ábra 1", mimeType: "image/png", dataBase64: PNG_BASE64 }],
+          }),
+        /updateExisting|logikai|boolean/i,
+      );
+      await assert.rejects(
+        () =>
+          svc.importBatch({
+            deckId,
+            cardMode: "recognition",
+            updateExisting: true,
+            items: [
+              {
+                externalKey: "FIG01",
+                title: "A".repeat(201),
+                mimeType: "image/png",
+                dataBase64: PNG_BASE64,
+                note: "Túl hosszú cím",
+              },
+            ],
+          }),
+        /címe|200/i,
+      );
+      await assert.rejects(
+        () =>
+          svc.importBatch({
+            deckId,
+            cardMode: "recognition",
+            updateExisting: true,
+            items: [
+              {
+                externalKey: "FIG01",
+                title: "Ábra 1",
+                mimeType: "image/png",
+                dataBase64: PNG_BASE64,
+                recognitionFields: Array.from({ length: 21 }, (_, idx) => ({
+                  label: `Mező ${idx + 1}`,
+                  value: "Érték",
+                })),
+              },
+            ],
+          }),
+        /20|szempontmező/i,
+      );
+
+      // 5) Occlusion note with 2 masks: updateExisting: true updates title/note, keeps masks & both cards' FSRS schedules
+      const occInit = await svc.importBatch({
+        deckId,
+        cardMode: "occlusion",
+        items: [
+          {
+            externalKey: "FIG-OCC-01",
+            title: "Kitakarásos ábra 1",
+            mimeType: "image/png",
+            dataBase64: PNG_BASE64,
+            masks: [
+              { id: "m-a", kind: "rect", x: 0.1, y: 0.1, w: 0.2, h: 0.2, groupId: null, order: 0, label: "Elem A" },
+              { id: "m-b", kind: "rect", x: 0.5, y: 0.5, w: 0.2, h: 0.2, groupId: null, order: 1, label: "Elem B" },
+            ],
+            note: "Régi jegyzet",
+          },
+        ],
+      });
+      assert.equal(occInit.createdCount, 1);
+      assert.equal(occInit.cardIds.length, 2);
+      const imageCountBeforeOccUpdate = fs.readdirSync(imagesDir).length;
+      const occBeforeNote = (await svc.getState()).notes.find((n) => n.externalKey === "FIG-OCC-01")!;
+      const occBeforeCards = (await svc.getState()).cards.filter((c) => c.noteId === occBeforeNote.id);
+
+      now += 60_000;
+      const occUpd = await svc.importBatch({
+        deckId,
+        cardMode: "occlusion",
+        updateExisting: true,
+        items: [
+          {
+            externalKey: "FIG-OCC-01",
+            title: "Kitakarásos ábra 1 — frissítve",
+            mimeType: "image/png",
+            dataBase64: PNG_BASE64,
+            note: "Új jegyzet",
+          },
+        ],
+      });
+      assert.equal(occUpd.createdCount, 0);
+      assert.equal(occUpd.updatedCount, 1);
+      assert.equal(occUpd.skippedCount, 0);
+      assert.deepEqual(
+        [...occUpd.cardIds].sort(),
+        occBeforeCards.map((c) => c.id).sort(),
+      );
+      assert.equal(fs.readdirSync(imagesDir).length, imageCountBeforeOccUpdate);
+      const occAfterSnap = await svc.getState();
+      const occAfterNote = occAfterSnap.notes.find((n) => n.id === occBeforeNote.id)!;
+      assert.equal(occAfterNote.title, "Kitakarásos ábra 1 — frissítve");
+      assert.equal(occAfterNote.note, "Új jegyzet");
+      assert.equal(occAfterNote.imageId, occBeforeNote.imageId);
+      assert.deepEqual(occAfterNote.masks, occBeforeNote.masks);
+      for (const oldC of occBeforeCards) {
+        const curC = occAfterSnap.cards.find((c) => c.id === oldC.id)!;
+        assert.deepEqual(curC.schedule, oldC.schedule);
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
