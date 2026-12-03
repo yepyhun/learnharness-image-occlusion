@@ -1,39 +1,56 @@
 import type { PluginFrontendContext, PluginWidgetHandle, PluginSurfaceProps } from "learnharness-plugin-api";
 import {
   MAX_MASK_NOTE_LEN,
+  MAX_NOTE_TEXT_LEN,
+  MAX_RECOGNITION_FIELDS,
+  MAX_RECOGNITION_LABEL_LEN,
+  MAX_RECOGNITION_VALUE_LEN,
   MIN_POLYGON_AREA,
   MIN_RECT_DIM,
   normalizeMaskGroups,
   pointInMask,
+  resolveCardMode,
   shoelaceArea,
   validateMasks,
   validateNoteMetadata,
+  validateRecognitionContent,
 } from "./geometry.ts";
 import {
+  classifyDroppedFiles,
   extractImageFileFromClipboard,
-  extractImageFileFromDrop,
+  getPdfDocumentsApi,
+  MAX_PDF_IMPORT_PAGES,
+  parsePdfPageRange,
+  partitionBatchItems,
+  pngBase64ToBlob,
   prepareImageForUpload,
   type AcquiredImageUrl,
+  type BatchDropValidationError,
   type ImageUrlCache,
   type PreparedImage,
 } from "./image-client.ts";
 import { ICON_SPARKLES } from "./icons.ts";
 import { SvgStage, svgEl } from "./svg-stage.ts";
-import type {
-  AiSettings,
-  DetectMasksInput,
-  DetectMasksResult,
-  OcclusionDeck,
-  OcclusionMask,
-  OcclusionMode,
-  OcclusionNote,
-  OcclusionProposal,
-  Point,
-  PolygonMask,
-  RectMask,
-  SaveNoteInput,
-  SaveNoteResult,
-  StateSnapshot,
+import {
+  DEFAULT_RECOGNITION_LABELS,
+  type AiSettings,
+  type CardMode,
+  type DetectMasksInput,
+  type DetectMasksResult,
+  type ImportBatchItemInput,
+  type ImportBatchResult,
+  type OcclusionDeck,
+  type OcclusionMask,
+  type OcclusionMode,
+  type OcclusionNote,
+  type OcclusionProposal,
+  type Point,
+  type PolygonMask,
+  type RecognitionField,
+  type RectMask,
+  type SaveNoteInput,
+  type SaveNoteResult,
+  type StateSnapshot,
 } from "./types.ts";
 
 type EditorTool = "select" | "rect" | "polygon" | "pan";
@@ -102,6 +119,513 @@ function groupBadgeMap(masks: readonly OcclusionMask[]): Map<string, string> {
   return map;
 }
 
+export interface BatchImportDialogOptions {
+  ctx: PluginFrontendContext;
+  parentSignal: AbortSignal;
+  decks: OcclusionDeck[];
+  defaultDeckId?: string;
+  files: File[];
+  validationErrors?: BatchDropValidationError[];
+  onImported: (state: StateSnapshot, summary: string) => void;
+}
+
+export interface PdfImportDialogOptions {
+  ctx: PluginFrontendContext;
+  parentSignal: AbortSignal;
+  decks: OcclusionDeck[];
+  defaultDeckId?: string;
+  file: File;
+  initialErrors?: BatchDropValidationError[];
+  onSinglePageRendered?: (blob: Blob, title: string) => void;
+  onImported: (state: StateSnapshot, summary: string) => void;
+}
+
+function buildDeckSelector(
+  decks: readonly OcclusionDeck[],
+  defaultDeckId?: string,
+): { field: HTMLLabelElement; select: HTMLSelectElement; newDeckInput: HTMLInputElement | null } {
+  const field = el("label", "io-field");
+  const select = el("select", "io-input");
+  for (const d of decks) {
+    const opt = el("option", undefined, d.name);
+    opt.value = d.id;
+    select.append(opt);
+  }
+  let newDeckInput: HTMLInputElement | null = null;
+  if (decks.length === 0) {
+    const createOpt = el("option", undefined, "+ Új pakli létrehozása");
+    createOpt.value = "__create_new__";
+    select.append(createOpt);
+    select.value = "__create_new__";
+    newDeckInput = el("input", "io-input");
+    newDeckInput.type = "text";
+    newDeckInput.maxLength = 120;
+    newDeckInput.placeholder = "Új pakli neve";
+    newDeckInput.value = "Általános";
+    field.append(el("span", "io-label", "Cél pakli"), select, newDeckInput);
+  } else {
+    select.value = defaultDeckId && decks.some((d) => d.id === defaultDeckId)
+      ? defaultDeckId
+      : decks[0]?.id ?? "";
+    field.append(el("span", "io-label", "Cél pakli"), select);
+  }
+  return { field, select, newDeckInput };
+}
+
+function renderErrorList(container: HTMLElement, errors: readonly BatchDropValidationError[]): void {
+  container.replaceChildren();
+  if (errors.length === 0) {
+    container.hidden = true;
+    return;
+  }
+  container.hidden = false;
+  container.append(el("strong", "io-label", `Kihagyott / hibás fájlok (${errors.length}):`));
+  const ul = el("ul", "io-batch-error-list");
+  for (const err of errors) {
+    ul.append(el("li", undefined, `${err.fileName}: ${err.reason}`));
+  }
+  container.append(ul);
+}
+
+function estimateBase64Bytes(b64: string): number {
+  return Math.floor((b64.length * 3) / 4);
+}
+
+export function openBatchImageImportDialog(
+  options: BatchImportDialogOptions,
+): PluginWidgetHandle<unknown> {
+  const { ctx, parentSignal, decks, defaultDeckId, files, validationErrors = [], onImported } = options;
+  let dialogHandle: PluginWidgetHandle<unknown> | null = null;
+
+  dialogHandle = ctx.ui.openDialog(
+    {
+      title: `Kötegelt képimport (${files.length} kép)`,
+      content: (container, hostSignal) => {
+        const scope = lifetime(parentSignal, hostSignal, ctx.signal);
+        const signal = scope.signal;
+        const workCtrl = new AbortController();
+        signal.addEventListener("abort", () => workCtrl.abort(), { once: true });
+
+        const root = el("div", "io-root io-dialog io-batch-dialog");
+        root.append(
+          el("h2", "io-dialog-heading", `Kötegelt képimport (${files.length} érvényes kép)`),
+          el(
+            "p",
+            "io-muted",
+            "Minden képfájlból külön kártya készül a kiválasztott pakliban. Nagyobb kötegek automatikusan 10-es csomagokban kerülnek mentésre.",
+          ),
+        );
+
+        const deckSel = buildDeckSelector(decks, defaultDeckId);
+
+        const modeField = el("label", "io-field");
+        const cardModeSelect = el("select", "io-input");
+        const optRec = el("option", undefined, "Felismerés (0 maszk, ajánlott felirat nélküli ábráknál)");
+        optRec.value = "recognition";
+        const optOcc = el("option", undefined, "Kitakarás (szerkeszthető piszkozat)");
+        optOcc.value = "occlusion";
+        cardModeSelect.append(optRec, optOcc);
+        cardModeSelect.value = "recognition";
+        modeField.append(el("span", "io-label", "Kártyamód"), cardModeSelect);
+
+        const sharedNoteField = el("label", "io-field");
+        const sharedNoteInput = el("textarea", "io-input io-textarea");
+        sharedNoteInput.rows = 2;
+        sharedNoteInput.maxLength = MAX_NOTE_TEXT_LEN;
+        sharedNoteInput.placeholder = "Opcionális közös megjegyzés minden importált kártyához…";
+        sharedNoteField.append(el("span", "io-label", "Közös jegyzet (opcionális)"), sharedNoteInput);
+
+        const errListBox = el("div", "io-batch-errors");
+        renderErrorList(errListBox, validationErrors);
+
+        const progressEl = el("p", "io-muted io-batch-progress");
+        const errorEl = el("p", "io-error");
+        errorEl.setAttribute("role", "alert");
+
+        const actions = el("div", "io-actions");
+        const btnImport = el("button", "io-btn io-btn-primary", `Importálás (${files.length} kép)`);
+        btnImport.type = "button";
+        btnImport.disabled = files.length === 0;
+        const btnCancel = el("button", "io-btn", "Mégse");
+        btnCancel.type = "button";
+        actions.append(btnImport, btnCancel);
+
+        root.append(deckSel.field, modeField, sharedNoteField, errListBox, progressEl, errorEl, actions);
+        container.append(root);
+
+        let running = false;
+        const runtimeErrors: BatchDropValidationError[] = [...validationErrors];
+
+        btnCancel.addEventListener(
+          "click",
+          () => {
+            workCtrl.abort();
+            dialogHandle?.dispose();
+          },
+          { signal },
+        );
+
+        btnImport.addEventListener(
+          "click",
+          async () => {
+            if (running || files.length === 0 || signal.aborted) return;
+            running = true;
+            btnImport.disabled = true;
+            errorEl.textContent = "";
+
+            try {
+              const chosenCardMode = cardModeSelect.value as CardMode;
+              const sharedNote = sharedNoteInput.value.trim();
+              const preparedItems: Array<{ item: ImportBatchItemInput; decodedBytes: number }> = [];
+
+              for (let i = 0; i < files.length; i++) {
+                if (workCtrl.signal.aborted || signal.aborted) return;
+                const file = files[i]!;
+                progressEl.textContent = `Képek előkészítése: ${i + 1} / ${files.length} (${file.name})…`;
+                try {
+                  const prep = await prepareImageForUpload(file);
+                  URL.revokeObjectURL(prep.previewUrl);
+                  if (workCtrl.signal.aborted || signal.aborted) return;
+                  const cleanTitle = file.name.replace(/\.[^.]+$/, "").trim().slice(0, 200) || `Ábra #${i + 1}`;
+                  preparedItems.push({
+                    decodedBytes: estimateBase64Bytes(prep.base64),
+                    item: {
+                      title: cleanTitle,
+                      mimeType: prep.mime,
+                      dataBase64: prep.base64,
+                      ...(sharedNote ? { note: sharedNote } : {}),
+                    },
+                  });
+                } catch (cause) {
+                  runtimeErrors.push({
+                    fileName: file.name,
+                    reason: cause instanceof Error ? cause.message : String(cause),
+                  });
+                  renderErrorList(errListBox, runtimeErrors);
+                }
+              }
+
+              if (preparedItems.length === 0) {
+                throw new Error("Egyetlen érvényes kép sem volt feldolgozható.");
+              }
+
+              const chunks = partitionBatchItems(preparedItems, 10, 12 * 1024 * 1024);
+              let resolvedDeckId = deckSel.select.value !== "__create_new__" ? deckSel.select.value : undefined;
+              const deckName =
+                deckSel.select.value === "__create_new__"
+                  ? deckSel.newDeckInput?.value.trim() || "Általános"
+                  : undefined;
+
+              let totalCreated = 0;
+              let totalSkipped = 0;
+
+              for (let c = 0; c < chunks.length; c++) {
+                if (workCtrl.signal.aborted || signal.aborted) return;
+                const chunk = chunks[c]!;
+                progressEl.textContent = `Mentés (${c + 1} / ${chunks.length}. csomag, ${chunk.length} kép)…`;
+                const res = await ctx.call<ImportBatchResult>("cards.importBatch", {
+                  ...(resolvedDeckId ? { deckId: resolvedDeckId } : { deckName }),
+                  cardMode: chosenCardMode,
+                  items: chunk.map((entry) => entry.item),
+                });
+                resolvedDeckId = res.deckId;
+                totalCreated += res.createdCount;
+                totalSkipped += res.skippedCount;
+              }
+
+              if (workCtrl.signal.aborted || signal.aborted) return;
+              const freshState = await ctx.call<StateSnapshot>("get-state");
+              if (signal.aborted) return;
+              const summary =
+                runtimeErrors.length > 0
+                  ? `Kötegelt import kész: ${totalCreated} kártya létrehozva, ${totalSkipped} kihagyva (${runtimeErrors.length} hibás fájl).`
+                  : `Kötegelt import kész: ${totalCreated} kártya létrehozva.`;
+              onImported(freshState, summary);
+              dialogHandle?.dispose();
+            } catch (cause) {
+              if (!signal.aborted && !workCtrl.signal.aborted) {
+                errorEl.textContent = cause instanceof Error ? cause.message : String(cause);
+                progressEl.textContent = "";
+              }
+            } finally {
+              running = false;
+              if (!signal.aborted) btnImport.disabled = false;
+            }
+          },
+          { signal },
+        );
+
+        return () => {
+          workCtrl.abort();
+          scope.abort();
+          root.remove();
+        };
+      },
+    },
+    { signal: parentSignal },
+  );
+
+  return dialogHandle;
+}
+
+export function openPdfImportDialog(
+  options: PdfImportDialogOptions,
+): PluginWidgetHandle<unknown> {
+  const {
+    ctx,
+    parentSignal,
+    decks,
+    defaultDeckId,
+    file,
+    initialErrors = [],
+    onSinglePageRendered,
+    onImported,
+  } = options;
+  let dialogHandle: PluginWidgetHandle<unknown> | null = null;
+
+  dialogHandle = ctx.ui.openDialog(
+    {
+      title: `PDF oldal importálása — ${file.name}`,
+      content: (container, hostSignal) => {
+        const scope = lifetime(parentSignal, hostSignal, ctx.signal);
+        const signal = scope.signal;
+        const workCtrl = new AbortController();
+        signal.addEventListener("abort", () => workCtrl.abort(), { once: true });
+
+        const root = el("div", "io-root io-dialog io-pdf-dialog");
+        const heading = el("h2", "io-dialog-heading", "PDF oldal importálása");
+        const infoEl = el("p", "io-muted", "PDF információk beolvasása…");
+        const formWrap = el("div", "io-pdf-form");
+        formWrap.hidden = true;
+
+        const rangeField = el("label", "io-field");
+        const rangeInput = el("input", "io-input");
+        rangeInput.type = "text";
+        rangeInput.placeholder = `pl. 1, 3-5 (max. ${MAX_PDF_IMPORT_PAGES} oldal)`;
+        rangeInput.value = "1";
+        rangeField.append(el("span", "io-label", "Oldalak / tartomány"), rangeInput);
+
+        const scaleField = el("label", "io-field");
+        const scaleSelect = el("select", "io-input");
+        for (const [val, label] of [
+          ["1", "1.0× (gyors)"],
+          ["1.5", "1.5× (ajánlott)"],
+          ["2", "2.0× (nagy felbontás)"],
+        ] as const) {
+          const opt = el("option", undefined, label);
+          opt.value = val;
+          scaleSelect.append(opt);
+        }
+        scaleSelect.value = "1.5";
+        scaleField.append(el("span", "io-label", "Raszterizálási felbontás (scale)"), scaleSelect);
+
+        const deckSel = buildDeckSelector(decks, defaultDeckId);
+
+        const modeField = el("label", "io-field");
+        const cardModeSelect = el("select", "io-input");
+        const optRec = el("option", undefined, "Felismerés (0 maszk, ajánlott)");
+        optRec.value = "recognition";
+        const optOcc = el("option", undefined, "Kitakarás (szerkeszthető piszkozat)");
+        optOcc.value = "occlusion";
+        cardModeSelect.append(optRec, optOcc);
+        cardModeSelect.value = "recognition";
+        modeField.append(el("span", "io-label", "Többoldalas batch kártyamód"), cardModeSelect);
+
+        const batchMetaHint = el(
+          "p",
+          "io-muted",
+          onSinglePageRendered
+            ? "1 oldal kiválasztásakor közvetlenül a Stúdió szerkesztőben nyílik meg; több oldalnál kötegelt mentés történik."
+            : "A kiválasztott oldalak PNG képként mentődnek a választott pakliba.",
+        );
+
+        formWrap.append(rangeField, scaleField, deckSel.field, modeField, batchMetaHint);
+
+        const errListBox = el("div", "io-batch-errors");
+        renderErrorList(errListBox, initialErrors);
+
+        const progressEl = el("p", "io-muted io-batch-progress");
+        const errorEl = el("p", "io-error");
+        errorEl.setAttribute("role", "alert");
+
+        const actions = el("div", "io-actions");
+        const btnImport = el("button", "io-btn io-btn-primary", "Oldalak importálása");
+        btnImport.type = "button";
+        btnImport.disabled = true;
+        const btnCancel = el("button", "io-btn", "Mégse");
+        btnCancel.type = "button";
+        actions.append(btnImport, btnCancel);
+
+        root.append(heading, infoEl, formWrap, errListBox, progressEl, errorEl, actions);
+        container.append(root);
+
+        btnCancel.addEventListener(
+          "click",
+          () => {
+            workCtrl.abort();
+            dialogHandle?.dispose();
+          },
+          { signal },
+        );
+
+        const pdfApi = getPdfDocumentsApi(ctx.documents);
+        if (!pdfApi) {
+          infoEl.textContent = "";
+          errorEl.textContent =
+            "A PDF-oldal importálás nem érhető el ebben a LearnHarness verzióban (a host nem biztosítja a documents.pdfInfo / renderPdfPage API-t).";
+          return () => {
+            workCtrl.abort();
+            scope.abort();
+            root.remove();
+          };
+        }
+
+        let pdfPageCount = 0;
+        let pdfTitle = file.name.replace(/\.pdf$/i, "").trim() || "PDF ábra";
+        let busy = false;
+
+        void pdfApi
+          .pdfInfo(file, { signal: workCtrl.signal })
+          .then((info) => {
+            if (signal.aborted || workCtrl.signal.aborted) return;
+            pdfPageCount = info.pageCount;
+            if (info.title?.trim()) {
+              pdfTitle = info.title.trim().slice(0, 160);
+            }
+            infoEl.textContent = `${pdfTitle} • ${pdfPageCount} oldal (max. ${MAX_PDF_IMPORT_PAGES} oldal/köteg)`;
+            rangeInput.value = pdfPageCount === 1 ? "1" : `1-${Math.min(pdfPageCount, 5)}`;
+            formWrap.hidden = false;
+            btnImport.disabled = false;
+          })
+          .catch((cause) => {
+            if (signal.aborted || workCtrl.signal.aborted) return;
+            infoEl.textContent = "";
+            errorEl.textContent = cause instanceof Error ? cause.message : String(cause);
+          });
+
+        btnImport.addEventListener(
+          "click",
+          async () => {
+            if (busy || pdfPageCount < 1 || signal.aborted) return;
+            errorEl.textContent = "";
+            try {
+              const pages = parsePdfPageRange(rangeInput.value, pdfPageCount, MAX_PDF_IMPORT_PAGES);
+              const scale = Number(scaleSelect.value) || 1.5;
+              busy = true;
+              btnImport.disabled = true;
+
+              if (pages.length === 1 && onSinglePageRendered) {
+                const targetPage = pages[0]!;
+                progressEl.textContent = `${targetPage}. oldal raszterizálása…`;
+                const rendered = await pdfApi.renderPdfPage(file, {
+                  page: targetPage,
+                  scale,
+                  signal: workCtrl.signal,
+                });
+                if (signal.aborted || workCtrl.signal.aborted) return;
+                const blob = pngBase64ToBlob(rendered.dataBase64);
+                onSinglePageRendered(blob, `${pdfTitle} — ${rendered.page}. oldal`);
+                dialogHandle?.dispose();
+                return;
+              }
+
+              const chosenCardMode = cardModeSelect.value as CardMode;
+              const preparedItems: Array<{ item: ImportBatchItemInput; decodedBytes: number }> = [];
+              const runtimeErrors: BatchDropValidationError[] = [...initialErrors];
+
+              for (let i = 0; i < pages.length; i++) {
+                if (signal.aborted || workCtrl.signal.aborted) return;
+                const pageNum = pages[i]!;
+                progressEl.textContent = `PDF oldal renderelése: ${i + 1} / ${pages.length} (${pageNum}. oldal)…`;
+                try {
+                  const rendered = await pdfApi.renderPdfPage(file, {
+                    page: pageNum,
+                    scale,
+                    signal: workCtrl.signal,
+                  });
+                  if (signal.aborted || workCtrl.signal.aborted) return;
+                  const blob = pngBase64ToBlob(rendered.dataBase64);
+                  const prep = await prepareImageForUpload(blob);
+                  URL.revokeObjectURL(prep.previewUrl);
+                  if (signal.aborted || workCtrl.signal.aborted) return;
+
+                  preparedItems.push({
+                    decodedBytes: estimateBase64Bytes(prep.base64),
+                    item: {
+                      title: `${pdfTitle} — ${rendered.page}. oldal`.slice(0, 200),
+                      mimeType: prep.mime,
+                      dataBase64: prep.base64,
+                    },
+                  });
+                } catch (cause) {
+                  if (workCtrl.signal.aborted || signal.aborted) return;
+                  runtimeErrors.push({
+                    fileName: `${file.name} (${pageNum}. oldal)`,
+                    reason: cause instanceof Error ? cause.message : String(cause),
+                  });
+                  renderErrorList(errListBox, runtimeErrors);
+                }
+              }
+
+              if (preparedItems.length === 0) {
+                throw new Error("Egyetlen PDF oldal sem volt renderelhető.");
+              }
+
+              const chunks = partitionBatchItems(preparedItems, 10, 12 * 1024 * 1024);
+              let resolvedDeckId = deckSel.select.value !== "__create_new__" ? deckSel.select.value : undefined;
+              const deckName =
+                deckSel.select.value === "__create_new__"
+                  ? deckSel.newDeckInput?.value.trim() || "Általános"
+                  : undefined;
+
+              let totalCreated = 0;
+              for (let c = 0; c < chunks.length; c++) {
+                if (signal.aborted || workCtrl.signal.aborted) return;
+                const chunk = chunks[c]!;
+                progressEl.textContent = `Mentés (${c + 1} / ${chunks.length}. csomag)…`;
+                const res = await ctx.call<ImportBatchResult>("cards.importBatch", {
+                  ...(resolvedDeckId ? { deckId: resolvedDeckId } : { deckName }),
+                  cardMode: chosenCardMode,
+                  items: chunk.map((entry) => entry.item),
+                });
+                resolvedDeckId = res.deckId;
+                totalCreated += res.createdCount;
+              }
+
+              if (signal.aborted || workCtrl.signal.aborted) return;
+              const freshState = await ctx.call<StateSnapshot>("get-state");
+              if (signal.aborted) return;
+              onImported(
+                freshState,
+                `PDF import kész: ${totalCreated} oldal mentve („${pdfTitle}”).`,
+              );
+              dialogHandle?.dispose();
+            } catch (cause) {
+              if (!signal.aborted && !workCtrl.signal.aborted) {
+                errorEl.textContent = cause instanceof Error ? cause.message : String(cause);
+                progressEl.textContent = "";
+              }
+            } finally {
+              busy = false;
+              if (!signal.aborted) btnImport.disabled = false;
+            }
+          },
+          { signal },
+        );
+
+        return () => {
+          workCtrl.abort();
+          scope.abort();
+          root.remove();
+        };
+      },
+    },
+    { signal: parentSignal },
+  );
+
+  return dialogHandle;
+}
+
 export interface OpenEditorOptions {
   ctx: PluginFrontendContext;
   parentSignal: AbortSignal;
@@ -110,6 +634,7 @@ export interface OpenEditorOptions {
   defaultDeckId?: string;
   existingNote?: OcclusionNote | null;
   initialProposal?: OcclusionProposal | null;
+  initialFile?: File | null;
   aiSettings?: AiSettings;
   onSaved: (state: StateSnapshot, noteId: string) => void;
 }
@@ -123,6 +648,7 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
     defaultDeckId,
     existingNote,
     initialProposal,
+    initialFile,
     aiSettings,
     onSaved,
   } = options;
@@ -148,6 +674,13 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
         root.setAttribute("data-plugin-initial-focus", "");
 
         // State
+        let cardMode: CardMode = resolveCardMode(existingNote?.cardMode);
+        let recognitionFields: RecognitionField[] =
+          existingNote?.recognitionFields && existingNote.recognitionFields.length > 0
+            ? existingNote.recognitionFields.map((f) => ({ label: f.label, value: f.value }))
+            : DEFAULT_RECOGNITION_LABELS.map((label) => ({ label, value: "" }));
+        let cardNoteText = existingNote?.note ?? "";
+
         let tool: EditorTool = existingNote || activeProposal ? "select" : "rect";
         let masks: OcclusionMask[] = existingNote
           ? cloneMasks(existingNote.masks)
@@ -253,13 +786,22 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
         const body = el("div", "io-editor-body");
         const stageCol = el("div", "io-editor-stage-col");
         const dropHint = el("div", "io-drop-zone");
-        const dropTitle = el("p", "io-drop-title", "Illessz be képet (Ctrl+V), húzd ide, vagy válassz fájlt");
-        const dropSub = el("p", "io-muted", "PNG, JPEG, WebP, GIF • max. 10 MiB • automatikus ≤ 2400 px optimalizálás");
+        const dropTitle = el(
+          "p",
+          "io-drop-title",
+          "Illessz be képet (Ctrl+V), húzz ide 1–30 képet vagy PDF-et, vagy válassz fájlt",
+        );
+        const dropSub = el(
+          "p",
+          "io-muted",
+          "PNG, JPEG, WebP, GIF (max. 10 MiB/kép) vagy PDF (oldalválasztó, max. 20 oldal)",
+        );
         const fileInput = el("input");
         fileInput.type = "file";
-        fileInput.accept = "image/png,image/jpeg,image/webp,image/gif";
+        fileInput.accept = "image/png,image/jpeg,image/webp,image/gif,application/pdf";
+        fileInput.multiple = true;
         fileInput.hidden = true;
-        const btnChooseImg = el("button", "io-btn io-btn-primary", "Kép kiválasztása…");
+        const btnChooseImg = el("button", "io-btn io-btn-primary", "Kép / PDF kiválasztása…");
         btnChooseImg.type = "button";
         btnChooseImg.addEventListener("click", () => fileInput.click(), { signal });
         dropHint.append(dropTitle, dropSub, btnChooseImg);
@@ -315,6 +857,16 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
           deckSelect.value = existingNote?.deckId ?? defaultDeckId ?? decks[0]?.id ?? "";
           deckField.append(el("span", "io-label", "Pakli"), deckSelect);
         }
+
+        const cardModeField = el("div", "io-field");
+        cardModeField.append(el("span", "io-label", "Kártyatípus"));
+        const cardModeSwitch = el("div", "io-mode-switch");
+        const btnModeOcc = el("button", "io-btn io-btn-sm", "Kitakarás (maszkok)");
+        btnModeOcc.type = "button";
+        const btnModeRec = el("button", "io-btn io-btn-sm", "Felismerés (0 maszk, Q&A)");
+        btnModeRec.type = "button";
+        cardModeSwitch.append(btnModeOcc, btnModeRec);
+        cardModeField.append(cardModeSwitch);
 
         const modeField = el("label", "io-field");
         const modeSelect = el("select", "io-input");
@@ -399,16 +951,147 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
         maskFields.append(maskLabelField, maskNoteField, maskGroupInfo);
         maskBox.append(maskHeading, maskEmpty, maskFields);
 
+        // Recognition mode structured Q&A inspector
+        const recognitionBox = el("section", "io-inspector-card io-recognition-card");
+        const recHeadingRow = el("div", "io-rec-heading-row");
+        recHeadingRow.append(el("h3", "io-inspector-heading", "Felismerés szempontok (Q&A)"));
+        const btnAddRecField = el("button", "io-btn io-btn-sm", "+ Szempont");
+        btnAddRecField.type = "button";
+        recHeadingRow.append(btnAddRecField);
+
+        const recFieldsList = el("div", "io-rec-fields-list");
+        let recFieldsRenderScope: AbortController | null = null;
+
+        const recNoteField = el("label", "io-field");
+        const recNoteInput = el("textarea", "io-input io-textarea");
+        recNoteInput.rows = 3;
+        recNoteInput.maxLength = MAX_NOTE_TEXT_LEN;
+        recNoteInput.placeholder = "Általános jegyzet / vizsgatipp (opcionális, ha legalább 1 szempont kitöltött)";
+        recNoteInput.value = cardNoteText;
+        recNoteInput.addEventListener(
+          "input",
+          () => {
+            cardNoteText = recNoteInput.value.slice(0, MAX_NOTE_TEXT_LEN);
+            updateControls();
+          },
+          { signal },
+        );
+        recNoteField.append(el("span", "io-label", "Jegyzet"), recNoteInput);
+        recognitionBox.append(recHeadingRow, recFieldsList, recNoteField);
+
+        function renderRecognitionFields(): void {
+          recFieldsRenderScope?.abort();
+          recFieldsRenderScope = lifetime(signal);
+          const rowSignal = recFieldsRenderScope.signal;
+          recFieldsList.replaceChildren();
+
+          for (let idx = 0; idx < recognitionFields.length; idx++) {
+            const field = recognitionFields[idx]!;
+            const row = el("div", "io-rec-field-row");
+            const top = el("div", "io-rec-row-top");
+            const labelInput = el("input", "io-input io-rec-label-input");
+            labelInput.type = "text";
+            labelInput.maxLength = MAX_RECOGNITION_LABEL_LEN;
+            labelInput.placeholder = "Szempont neve";
+            labelInput.value = field.label;
+            labelInput.addEventListener(
+              "input",
+              () => {
+                recognitionFields[idx] = { ...recognitionFields[idx]!, label: labelInput.value };
+              },
+              { signal: rowSignal },
+            );
+
+            const removeBtn = el("button", "io-icon-btn", "×");
+            removeBtn.type = "button";
+            removeBtn.title = "Szempont eltávolítása";
+            removeBtn.setAttribute("aria-label", "Szempont eltávolítása");
+            removeBtn.addEventListener(
+              "click",
+              () => {
+                recognitionFields.splice(idx, 1);
+                renderRecognitionFields();
+                updateControls();
+              },
+              { signal: rowSignal },
+            );
+            top.append(labelInput, removeBtn);
+
+            const valueInput = el("textarea", "io-input io-rec-value-input");
+            valueInput.rows = 2;
+            valueInput.maxLength = MAX_RECOGNITION_VALUE_LEN;
+            valueInput.placeholder = "Válasz / jellemzők (üresen hagyható)…";
+            valueInput.value = field.value;
+            valueInput.addEventListener(
+              "input",
+              () => {
+                recognitionFields[idx] = { ...recognitionFields[idx]!, value: valueInput.value };
+                updateControls();
+              },
+              { signal: rowSignal },
+            );
+
+            row.append(top, valueInput);
+            recFieldsList.append(row);
+          }
+          btnAddRecField.disabled = recognitionFields.length >= MAX_RECOGNITION_FIELDS;
+        }
+
+        btnAddRecField.addEventListener(
+          "click",
+          () => {
+            if (recognitionFields.length >= MAX_RECOGNITION_FIELDS) return;
+            recognitionFields.push({ label: "", value: "" });
+            renderRecognitionFields();
+            updateControls();
+          },
+          { signal },
+        );
+
         const statusBar = el("div", "io-editor-status");
         const maskSummary = el("p", "io-muted");
         const errorBox = el("p", "io-error");
         errorBox.setAttribute("role", "alert");
         statusBar.append(maskSummary, errorBox);
 
-        sidebar.append(titleField, deckField, modeField, replaceRow, aiBox, maskBox, statusBar);
+        sidebar.append(
+          titleField,
+          deckField,
+          cardModeField,
+          modeField,
+          replaceRow,
+          recognitionBox,
+          aiBox,
+          maskBox,
+          statusBar,
+        );
         body.append(stageCol, sidebar);
         root.append(header, body);
         container.append(root);
+
+        function setCardMode(nextMode: CardMode): void {
+          if (cardMode === nextMode) return;
+          cardMode = nextMode;
+          if (cardMode === "recognition") {
+            cancelActiveAiDetect();
+            draftPolygon = [];
+            draftRect = null;
+            selectedIds.clear();
+            if (recognitionFields.length === 0) {
+              recognitionFields = DEFAULT_RECOGNITION_LABELS.map((label) => ({ label, value: "" }));
+              renderRecognitionFields();
+            }
+            stage.setPanToolActive(true);
+          } else {
+            stage.setPanToolActive(tool === "pan");
+          }
+          showError("");
+          renderAll();
+        }
+
+        btnModeOcc.addEventListener("click", () => setCardMode("occlusion"), { signal });
+        btnModeRec.addEventListener("click", () => setCardMode("recognition"), { signal });
+        renderRecognitionFields();
 
         function showError(msg: string): void {
           if (!signal.aborted) errorBox.textContent = msg;
@@ -541,6 +1224,15 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
         }
 
         function updateControls(): void {
+          const isRec = cardMode === "recognition";
+          btnModeOcc.classList.toggle("is-active", !isRec);
+          btnModeRec.classList.toggle("is-active", isRec);
+          toolGroup.hidden = isRec;
+          modeField.hidden = isRec;
+          aiBox.hidden = isRec;
+          maskBox.hidden = isRec;
+          recognitionBox.hidden = !isRec;
+
           for (const [id, btn] of toolButtons) {
             btn.classList.toggle("is-active", tool === id);
           }
@@ -550,17 +1242,27 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
           btnUndo.disabled = undoStack.length === 0;
           btnRedo.disabled = redoStack.length === 0;
 
-          const cardCount = new Set(masks.map((m) => (m.groupId ? `g:${m.groupId}` : `m:${m.id}`))).size;
-          maskSummary.textContent =
-            masks.length === 0
-              ? "Legalább 1 maszk szükséges a mentéshez."
-              : `${masks.length} maszk → ${cardCount} tanulókártya`;
+          if (isRec) {
+            const hasRecContent =
+              recognitionFields.some((f) => f.value.trim().length > 0) ||
+              cardNoteText.trim().length > 0;
+            maskSummary.textContent = hasRecContent
+              ? "Felismerés mód (0 maszk) → 1 tanulókártya"
+              : "Tölts ki legalább 1 szempontmezőt vagy jegyzetet a mentéshez.";
+            btnSave.disabled = saving || !hasImage || !hasRecContent;
+          } else {
+            const cardCount = new Set(masks.map((m) => (m.groupId ? `g:${m.groupId}` : `m:${m.id}`))).size;
+            maskSummary.textContent =
+              masks.length === 0
+                ? "Legalább 1 maszk szükséges a mentéshez."
+                : `${masks.length} maszk → ${cardCount} tanulókártya`;
+            btnSave.disabled = saving || !hasImage || masks.length === 0;
+          }
 
-          btnSave.disabled = saving || !hasImage || masks.length === 0;
           btnAiCancel.hidden = !aiBusy;
           aiDetectBtnHandle.update({
             label: aiBusy ? "AI elemzés…" : "AI automatikus kitakarás",
-            disabled: aiBusy || saving || !hasImage,
+            disabled: aiBusy || saving || !hasImage || isRec,
           });
         }
 
@@ -745,6 +1447,12 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
         }
 
         function renderAll(): void {
+          if (cardMode === "recognition") {
+            stage.renderMasks([], () => ({}));
+            stage.overlayLayer.replaceChildren();
+            updateControls();
+            return;
+          }
           const badges = groupBadgeMap(masks);
           stage.renderMasks(masks, (m) => ({
             selected: selectedIds.has(m.id),
@@ -810,9 +1518,9 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
             }
             renderAll();
 
-            // Auto-detect masks on paste/drop/upload for new empty cards when enabled
+            // Auto-detect masks on paste/drop/upload for new empty occlusion cards when enabled
             const autoEnabled = aiSettings?.autoDetectOnPaste !== false;
-            if (autoEnabled && !existingNote && !activeProposal && masks.length === 0) {
+            if (autoEnabled && cardMode === "occlusion" && !existingNote && !activeProposal && masks.length === 0) {
               void runAiDetect({ auto: true });
             }
           } catch (cause) {
@@ -820,12 +1528,79 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
           }
         }
 
+        function handleIncomingFiles(rawFiles: FileList | readonly File[] | null | undefined): void {
+          const classified = classifyDroppedFiles(rawFiles);
+          if (classified.images.length === 0 && classified.pdfs.length === 0) {
+            if (classified.errors.length > 0) {
+              showError(classified.errors.map((e) => `${e.fileName}: ${e.reason}`).join("\n"));
+            }
+            return;
+          }
+
+          if (classified.pdfs.length > 0 && classified.images.length === 0) {
+            const pdfFile = classified.pdfs[0]!;
+            const extraErrors = [...classified.errors];
+            if (classified.pdfs.length > 1) {
+              extraErrors.push({
+                fileName: "(PDF)",
+                reason: `Egyszerre 1 PDF nyitható meg — ${classified.pdfs.length - 1} további PDF kihagyva.`,
+              });
+            }
+            openPdfImportDialog({
+              ctx,
+              parentSignal: signal,
+              decks,
+              defaultDeckId: deckSelect.value !== "__create_new__" ? deckSelect.value : defaultDeckId,
+              file: pdfFile,
+              initialErrors: extraErrors,
+              onSinglePageRendered: (blob, suggestedTitle) => {
+                void loadFile(blob, suggestedTitle);
+              },
+              onImported: (freshState) => {
+                onSaved(freshState, "");
+                handle?.dispose();
+              },
+            });
+            return;
+          }
+
+          if (classified.images.length === 1 && classified.pdfs.length === 0) {
+            const single = classified.images[0]!;
+            void loadFile(single, single.name).then(() => {
+              if (classified.errors.length > 0 && !signal.aborted) {
+                showError(classified.errors.map((e) => `${e.fileName}: ${e.reason}`).join("\n"));
+              }
+            });
+            return;
+          }
+
+          const allErrors = [...classified.errors];
+          for (const skippedPdf of classified.pdfs) {
+            allErrors.push({
+              fileName: skippedPdf.name,
+              reason: "Vegyes kép+PDF dropnál a PDF-et külön húzd be az oldalválasztóhoz.",
+            });
+          }
+          openBatchImageImportDialog({
+            ctx,
+            parentSignal: signal,
+            decks,
+            defaultDeckId: deckSelect.value !== "__create_new__" ? deckSelect.value : defaultDeckId,
+            files: classified.images,
+            validationErrors: allErrors,
+            onImported: (freshState) => {
+              onSaved(freshState, "");
+              handle?.dispose();
+            },
+          });
+        }
+
         fileInput.addEventListener(
           "change",
           () => {
-            const file = fileInput.files?.[0];
+            const files = fileInput.files ? Array.from(fileInput.files) : [];
             fileInput.value = "";
-            if (file) void loadFile(file, file.name);
+            if (files.length > 0) handleIncomingFiles(files);
           },
           { signal },
         );
@@ -851,8 +1626,7 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
           (event) => {
             event.preventDefault();
             root.classList.remove("is-dragover");
-            const file = extractImageFileFromDrop(event);
-            if (file) void loadFile(file, file.name);
+            handleIncomingFiles(event.dataTransfer?.files);
           },
           { signal },
         );
@@ -876,7 +1650,7 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
         stage.svg.addEventListener(
           "pointerdown",
           (event) => {
-            if (!hasImage || event.button !== 0 || tool === "pan") return;
+            if (!hasImage || event.button !== 0 || tool === "pan" || cardMode === "recognition") return;
             const target = event.target as Element | null;
             const pt = stage.clientToNormalized(event.clientX, event.clientY);
 
@@ -1138,7 +1912,7 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
             return;
           }
 
-          if (isEditableTarget(event.target)) return;
+          if (isEditableTarget(event.target) || cardMode === "recognition") return;
 
           const mod = event.ctrlKey || event.metaKey;
           if (mod && event.key.toLowerCase() === "z") {
@@ -1198,7 +1972,11 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
               let deckId = deckSelect.value;
               if (!deckId) throw new Error("Válassz egy paklit.");
               const meta = validateNoteMetadata(titleInput.value, imageWidth, imageHeight);
-              const validMasks = validateMasks(masks);
+              const validMasks = cardMode === "recognition" ? [] : validateMasks(masks, "occlusion");
+              const validRec =
+                cardMode === "recognition"
+                  ? validateRecognitionContent(recognitionFields, cardNoteText)
+                  : null;
 
               saving = true;
               updateControls();
@@ -1218,7 +1996,14 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
                 deckId,
                 title: meta.title,
                 mode: modeSelect.value as OcclusionMode,
+                cardMode,
                 masks: validMasks,
+                ...(validRec
+                  ? {
+                      recognitionFields: validRec.recognitionFields,
+                      ...(validRec.note !== undefined ? { note: validRec.note } : {}),
+                    }
+                  : {}),
                 ...(uploadedImage
                   ? {
                       image: {
@@ -1261,11 +2046,17 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
             .catch((cause) => {
               showError(cause instanceof Error ? cause.message : String(cause));
             });
+        } else if (initialFile) {
+          void loadFile(initialFile, initialFile.name);
         }
 
+        if (cardMode === "recognition") {
+          stage.setPanToolActive(true);
+        }
         renderAll();
 
         return () => {
+          recFieldsRenderScope?.abort();
           cancelActiveAiDetect();
           aiDetectBtnHandle.dispose();
           scope.abort();

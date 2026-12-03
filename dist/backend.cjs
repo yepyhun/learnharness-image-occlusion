@@ -30,6 +30,9 @@ var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: tru
 // src/backend.ts
 var backend_exports = {};
 __export(backend_exports, {
+  IMPORT_BATCH_MAX_ITEMS: () => IMPORT_BATCH_MAX_ITEMS,
+  IMPORT_BATCH_MAX_TOTAL_BYTES: () => IMPORT_BATCH_MAX_TOTAL_BYTES,
+  IMPORT_BATCH_MIN_ITEMS: () => IMPORT_BATCH_MIN_ITEMS,
   activate: () => activate,
   createBackendService: () => createBackendService
 });
@@ -382,7 +385,75 @@ var MAX_MASK_NOTE_LEN = 2e3;
 var MAX_MASK_LABEL_LEN = 200;
 var MAX_TITLE_LEN = 200;
 var MAX_IMAGE_DIM = 16384;
+var RECOGNITION_TARGET_KEY = "recognition";
+var MAX_RECOGNITION_FIELDS = 20;
+var MAX_RECOGNITION_LABEL_LEN = 120;
+var MAX_RECOGNITION_VALUE_LEN = 2e3;
+var MAX_NOTE_TEXT_LEN = 4e3;
+var MAX_EXTERNAL_KEY_LEN = 256;
 var ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+function resolveCardMode(cardMode) {
+  if (cardMode === void 0 || cardMode === null || cardMode === "occlusion") {
+    return "occlusion";
+  }
+  if (cardMode === "recognition") {
+    return "recognition";
+  }
+  throw new Error("\xC9rv\xE9nytelen k\xE1rtyam\xF3d (csak occlusion vagy recognition enged\xE9lyezett).");
+}
+function validateRecognitionContent(rawFields, rawNote, options = {}) {
+  let recognitionFields = [];
+  if (rawFields !== void 0 && rawFields !== null) {
+    if (!Array.isArray(rawFields)) {
+      throw new Error("A felismer\xE9s szempontmez\u0151k list\xE1ja \xE9rv\xE9nytelen.");
+    }
+    if (rawFields.length > MAX_RECOGNITION_FIELDS) {
+      throw new Error(`Legfeljebb ${MAX_RECOGNITION_FIELDS} szempontmez\u0151 enged\xE9lyezett.`);
+    }
+    const cleaned = [];
+    for (let i = 0; i < rawFields.length; i++) {
+      const item = rawFields[i];
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        throw new Error(`\xC9rv\xE9nytelen szempontmez\u0151 (#${i + 1}).`);
+      }
+      if (typeof item.label !== "string") {
+        throw new Error(`A szempontmez\u0151 c\xEDme sz\xF6veg lehet (#${i + 1}).`);
+      }
+      if (typeof item.value !== "string") {
+        throw new Error(`A szempontmez\u0151 \xE9rt\xE9ke sz\xF6veg lehet (#${i + 1}).`);
+      }
+      const label = item.label.trim();
+      const value = item.value.trim();
+      if (label.length > MAX_RECOGNITION_LABEL_LEN) {
+        throw new Error(`A szempontmez\u0151 c\xEDme legfeljebb ${MAX_RECOGNITION_LABEL_LEN} karakter lehet.`);
+      }
+      if (value.length > MAX_RECOGNITION_VALUE_LEN) {
+        throw new Error(`A szempontmez\u0151 \xE9rt\xE9ke legfeljebb ${MAX_RECOGNITION_VALUE_LEN} karakter lehet.`);
+      }
+      if (value.length > 0) {
+        cleaned.push({ label, value });
+      }
+    }
+    recognitionFields = cleaned;
+  }
+  let note;
+  if (rawNote !== void 0 && rawNote !== null && rawNote !== "") {
+    if (typeof rawNote !== "string") {
+      throw new Error("A k\xE1rtya jegyzete sz\xF6veg lehet.");
+    }
+    const trimmed = rawNote.trim();
+    if (trimmed.length > MAX_NOTE_TEXT_LEN) {
+      throw new Error(`A k\xE1rtya jegyzete legfeljebb ${MAX_NOTE_TEXT_LEN} karakter lehet.`);
+    }
+    if (trimmed.length > 0) {
+      note = trimmed;
+    }
+  }
+  if (!options.allowEmpty && recognitionFields.length === 0 && !note) {
+    throw new Error("Felismer\xE9s m\xF3dban legal\xE1bb egy kit\xF6lt\xF6tt szempontmez\u0151 vagy jegyzet k\xF6telez\u0151.");
+  }
+  return { recognitionFields, ...note !== void 0 ? { note } : {} };
+}
 function shoelaceArea(points) {
   if (points.length < 3) return 0;
   let sum = 0;
@@ -425,11 +496,14 @@ function validateNoteMetadata(title, imageWidth, imageHeight) {
   }
   return { title: trimmed, imageWidth, imageHeight };
 }
-function validateMasks(rawMasks) {
+function validateMasks(rawMasks, cardMode = "occlusion") {
   if (!Array.isArray(rawMasks)) {
     throw new Error("A maszkok list\xE1ja \xE9rv\xE9nytelen.");
   }
-  if (rawMasks.length < MIN_MASKS) {
+  if (cardMode === "recognition" && rawMasks.length === 0) {
+    return [];
+  }
+  if (cardMode !== "recognition" && rawMasks.length < MIN_MASKS) {
     throw new Error("Legal\xE1bb 1 maszk sz\xFCks\xE9ges a ment\xE9shez.");
   }
   if (rawMasks.length > MAX_MASKS) {
@@ -553,15 +627,33 @@ function defaultCardId() {
   }
   return `card-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
-function syncNoteCards(oldNote, nextMasks, existingCards, deckId, now, noteId, idFactory = defaultCardId) {
+function syncNoteCards(oldNote, nextMasks, existingCards, deckId, now, noteId, idFactory = defaultCardId, cardMode) {
   const resolvedNoteId = noteId ?? oldNote?.id ?? "";
-  const normalizedMasks = normalizeMaskGroups(nextMasks);
+  const effectiveCardMode = cardMode ?? resolveCardMode(oldNote?.cardMode);
   const existingByKey = /* @__PURE__ */ new Map();
   for (const card of existingCards) {
     if (!resolvedNoteId || card.noteId === resolvedNoteId) {
       existingByKey.set(card.targetKey, card);
     }
   }
+  if (effectiveCardMode === "recognition") {
+    const existingRecog = existingByKey.get(RECOGNITION_TARGET_KEY);
+    const recogCard = existingRecog ? {
+      ...existingRecog,
+      deckId,
+      noteId: resolvedNoteId || existingRecog.noteId,
+      schedule: { ...existingRecog.schedule }
+    } : {
+      id: idFactory(),
+      noteId: resolvedNoteId,
+      deckId,
+      targetKey: RECOGNITION_TARGET_KEY,
+      schedule: createSchedule(now),
+      createdAt: now
+    };
+    return { normalizedMasks: [], nextCards: [recogCard] };
+  }
+  const normalizedMasks = normalizeMaskGroups(nextMasks);
   const oldMaskById = /* @__PURE__ */ new Map();
   if (oldNote) {
     for (const m of normalizeMaskGroups(oldNote.masks)) {
@@ -1335,6 +1427,33 @@ function renderSvgShapes(note, targetKey, revealed) {
 function renderCardHtml(note, card, revealed) {
   const mediaFile = `io_${note.imageId}.${note.imageExt}`;
   const titleHtml = note.title ? `<div style="font-weight:600;margin-bottom:8px">${renderAnkiText(note.title)}</div>` : "";
+  if (note.cardMode === "recognition") {
+    const cleanImgHtml = `<div style="position:relative;display:inline-block;max-width:100%"><img src="${mediaFile}" style="display:block;max-width:100%;height:auto"></div>`;
+    const filledFields = (note.recognitionFields ?? []).filter((f) => f.value.trim().length > 0);
+    if (!revealed) {
+      const cues = filledFields.map((f) => f.label.trim()).filter((label) => label.length > 0).map((label) => renderAnkiText(label));
+      const promptHtml = cues.length > 0 ? `<div style="margin-top:8px;opacity:0.85">Azonos\xEDtsd: ${cues.join(" \xB7 ")}</div>` : `<div style="margin-top:8px;opacity:0.85">Azonos\xEDtsd a k\xE9pen l\xE1that\xF3 strukt\xFAr\xE1kat \xE9s f\u0151bb jellemz\u0151ket.</div>`;
+      return `${titleHtml}${cleanImgHtml}${promptHtml}`;
+    }
+    const answerRows = [];
+    for (const field of filledFields) {
+      const label = field.label.trim();
+      const val = field.value.trim();
+      if (label) {
+        answerRows.push(
+          `<div style="margin-top:6px"><strong>${renderAnkiText(label)}:</strong> ${renderAnkiText(val)}</div>`
+        );
+      } else {
+        answerRows.push(`<div style="margin-top:6px">${renderAnkiText(val)}</div>`);
+      }
+    }
+    const noteText = note.note?.trim();
+    if (noteText) {
+      answerRows.push(`<div style="margin-top:8px">${renderAnkiText(noteText)}</div>`);
+    }
+    const extraHtml2 = answerRows.length > 0 ? `<div style="margin-top:8px">${answerRows.join("")}</div>` : "";
+    return `${titleHtml}${cleanImgHtml}${extraHtml2}`;
+  }
   const shapes = renderSvgShapes(note, card.targetKey, revealed);
   const stageHtml = `<div style="position:relative;display:inline-block;max-width:100%"><img src="${mediaFile}" style="display:block;max-width:100%;height:auto"><svg viewBox="0 0 ${fmtNum(note.imageWidth)} ${fmtNum(note.imageHeight)}" preserveAspectRatio="none" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none">${shapes}</svg></div>`;
   if (!revealed) {
@@ -1415,8 +1534,7 @@ function buildAnkiExportZip(state, dataDir, options = {}) {
     const front = renderCardHtml(note, card, false);
     const back = renderCardHtml(note, card, true);
     const deckCol = sanitizeDeckName(deck.name);
-    const modeTag = note.mode === "hide-all-guess-one" ? "io-hide-all" : "io-hide-one";
-    const tags = `image-occlusion ${modeTag}`;
+    const tags = note.cardMode === "recognition" ? "image-occlusion recognition" : `image-occlusion ${note.mode === "hide-all-guess-one" ? "io-hide-all" : "io-hide-one"}`;
     rows.push(
       [
         escapeTsvField(guid),
@@ -1761,6 +1879,11 @@ function parseAndValidateStoreJson(raw) {
   const cloned = structuredClone(obj);
   cloned.aiSettings = aiSettings;
   cloned.proposals = Array.isArray(cloned.proposals) ? cloned.proposals : [];
+  for (const note of cloned.notes) {
+    if (note && typeof note === "object" && note.cardMode !== void 0 && note.cardMode !== "occlusion" && note.cardMode !== "recognition") {
+      throw new Error(`Invalid note cardMode: ${String(note.cardMode)}`);
+    }
+  }
   return cloned;
 }
 function assertNotSymlink(filePath) {
@@ -2356,6 +2479,23 @@ async function detectOcclusionMasks(params) {
 // src/backend.ts
 var MAX_TICKETS = 200;
 var VALID_MODES2 = /* @__PURE__ */ new Set(["hide-all-guess-one", "hide-one-guess-one"]);
+var ALLOWED_IMPORT_MIMES = /* @__PURE__ */ new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+var IMPORT_BATCH_MIN_ITEMS = 1;
+var IMPORT_BATCH_MAX_ITEMS = 10;
+var IMPORT_BATCH_MAX_TOTAL_BYTES = 12 * 1024 * 1024;
+var IMPORT_BATCH_MAX_RAW_BASE64 = 17e6;
+function validateOptionalExternalKey(raw) {
+  if (raw === void 0 || raw === null || raw === "") return void 0;
+  if (typeof raw !== "string") {
+    throw new Error("Az externalKey csak sz\xF6veg lehet.");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return void 0;
+  if (trimmed.length > MAX_EXTERNAL_KEY_LEN || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error(`\xC9rv\xE9nytelen externalKey (1\u2013${MAX_EXTERNAL_KEY_LEN} nyomtathat\xF3 karakter).`);
+  }
+  return trimmed;
+}
 function asRecord(input, name) {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     throw new Error(`Invalid input for ${name}`);
@@ -2641,11 +2781,16 @@ function createBackendService(dataDir, options = {}) {
     if (typeof input.deckId !== "string" || !input.deckId) {
       throw new Error("A pakli kiv\xE1laszt\xE1sa k\xF6telez\u0151.");
     }
-    if (!VALID_MODES2.has(input.mode)) {
+    const cardMode = resolveCardMode(input.cardMode);
+    const resolvedMode = input.mode === void 0 && cardMode === "recognition" ? "hide-all-guess-one" : input.mode;
+    if (!VALID_MODES2.has(resolvedMode)) {
       throw new Error("\xC9rv\xE9nytelen kitakar\xE1si m\xF3d.");
     }
     const proposalId = typeof input.proposalId === "string" && input.proposalId.trim() ? input.proposalId.trim() : void 0;
-    const normalizedMasks = validateMasks(input.masks);
+    const rawMasks = cardMode === "recognition" && input.masks === void 0 ? [] : input.masks;
+    const normalizedMasks = validateMasks(rawMasks, cardMode);
+    const recContent = cardMode === "recognition" ? validateRecognitionContent(input.recognitionFields, input.note) : validateRecognitionContent(void 0, input.note, { allowEmpty: true });
+    const externalKey = validateOptionalExternalKey(input.externalKey);
     const current = store.getState();
     const deck = current.decks.find((d) => d.id === input.deckId);
     if (!deck) throw new Error("A kiv\xE1lasztott pakli nem tal\xE1lhat\xF3.");
@@ -2702,12 +2847,22 @@ function createBackendService(dataDir, options = {}) {
           }
         }
         const existingNoteCards = draft.cards.filter((c) => c.noteId === noteId);
-        const synced = syncNoteCards(prevNote, normalizedMasks, existingNoteCards, input.deckId, now, noteId);
+        const synced = syncNoteCards(
+          prevNote,
+          normalizedMasks,
+          existingNoteCards,
+          input.deckId,
+          now,
+          noteId,
+          void 0,
+          cardMode
+        );
         const imageId = writtenImage ? writtenImage.imageId : prevNote ? prevNote.imageId : draftProposal.imageId;
         const imageExt = writtenImage ? writtenImage.ext : prevNote ? prevNote.imageExt : draftProposal.imageExt;
         const imageMime = writtenImage ? writtenImage.mime : prevNote ? prevNote.imageMime : draftProposal.imageMime;
         const imageWidth = writtenImage ? meta.imageWidth : prevNote ? meta.imageWidth : draftProposal.imageWidth;
         const imageHeight = writtenImage ? meta.imageHeight : prevNote ? meta.imageHeight : draftProposal.imageHeight;
+        const effectiveExternalKey = externalKey ?? prevNote?.externalKey;
         const nextNote = {
           id: noteId,
           deckId: input.deckId,
@@ -2717,8 +2872,12 @@ function createBackendService(dataDir, options = {}) {
           imageMime,
           imageWidth,
           imageHeight,
-          mode: input.mode,
+          mode: resolvedMode,
+          ...cardMode === "recognition" ? { cardMode } : input.cardMode ? { cardMode } : {},
           masks: synced.normalizedMasks,
+          ...cardMode === "recognition" && recContent.recognitionFields.length > 0 ? { recognitionFields: recContent.recognitionFields } : {},
+          ...recContent.note !== void 0 ? { note: recContent.note } : {},
+          ...effectiveExternalKey !== void 0 ? { externalKey: effectiveExternalKey } : {},
           createdAt: prevNote ? prevNote.createdAt : now,
           updatedAt: now
         };
@@ -3485,6 +3644,247 @@ function createBackendService(dataDir, options = {}) {
       bytes: built.zipBytes.byteLength
     };
   }
+  async function importBatch(rawInput) {
+    const input = asRecord(rawInput, "cards.importBatch");
+    const cardMode = resolveCardMode(input.cardMode ?? "recognition");
+    const explicitDeckId = typeof input.deckId === "string" && input.deckId.trim() ? input.deckId.trim() : void 0;
+    const explicitDeckName = typeof input.deckName === "string" && input.deckName.trim() ? validateDeckName(input.deckName) : void 0;
+    if (!Array.isArray(input.items)) {
+      throw new Error("A cards.importBatch 'items' mez\u0151je k\xF6telez\u0151 t\xF6mb.");
+    }
+    if (input.items.length < IMPORT_BATCH_MIN_ITEMS || input.items.length > IMPORT_BATCH_MAX_ITEMS) {
+      throw new Error(
+        `A cards.importBatch h\xEDv\xE1sonk\xE9nt ${IMPORT_BATCH_MIN_ITEMS}\u2013${IMPORT_BATCH_MAX_ITEMS} elemet fogad el.`
+      );
+    }
+    const preState = store.getState();
+    let preResolvedDeck;
+    if (explicitDeckId) {
+      preResolvedDeck = preState.decks.find((d) => d.id === explicitDeckId);
+      if (!preResolvedDeck) {
+        throw new Error("A kiv\xE1lasztott pakli nem tal\xE1lhat\xF3.");
+      }
+    } else if (explicitDeckName) {
+      const lower = explicitDeckName.toLowerCase();
+      preResolvedDeck = preState.decks.find((d) => d.name.trim().toLowerCase() === lower);
+    } else {
+      preResolvedDeck = preState.decks[0];
+    }
+    const existingExternalKeys = /* @__PURE__ */ new Set();
+    if (preResolvedDeck) {
+      for (const n of preState.notes) {
+        if (n.deckId === preResolvedDeck.id && n.externalKey) {
+          existingExternalKeys.add(n.externalKey);
+        }
+      }
+    }
+    let rawBase64Sum = 0;
+    let totalDecodedBytes = 0;
+    const seenBatchKeys = /* @__PURE__ */ new Set();
+    const toCreate = [];
+    let preSkippedCount = 0;
+    for (let i = 0; i < input.items.length; i++) {
+      const itemObj = asRecord(input.items[i], `cards.importBatch.items[${i}]`);
+      const mimeType = itemObj.mimeType;
+      if (typeof mimeType !== "string" || !ALLOWED_IMPORT_MIMES.has(mimeType)) {
+        throw new Error(
+          `Nem t\xE1mogatott MIME t\xEDpus (#${i + 1}): csak image/png, image/jpeg, image/webp vagy image/gif enged\xE9lyezett.`
+        );
+      }
+      const dataBase64 = itemObj.dataBase64;
+      if (typeof dataBase64 !== "string" || dataBase64.length === 0) {
+        throw new Error(`\xDCres vagy \xE9rv\xE9nytelen dataBase64 (#${i + 1}).`);
+      }
+      rawBase64Sum += dataBase64.length;
+      if (rawBase64Sum > IMPORT_BATCH_MAX_RAW_BASE64) {
+        throw new Error("A batch import \xF6sszm\xE9rete meghaladja a 12 MiB korl\xE1tot.");
+      }
+      const decoded = decodeAndValidateBase64Image(dataBase64);
+      if (decoded.mime !== mimeType) {
+        throw new Error(
+          `A megadott MIME t\xEDpus (${mimeType}) nem egyezik a f\xE1jl val\xF3di (magic-byte) form\xE1tum\xE1val (${decoded.mime}) (#${i + 1}).`
+        );
+      }
+      totalDecodedBytes += decoded.buffer.length;
+      if (totalDecodedBytes > IMPORT_BATCH_MAX_TOTAL_BYTES) {
+        throw new Error("A batch import \xF6sszes dek\xF3dolt m\xE9rete meghaladja a 12 MiB korl\xE1tot.");
+      }
+      const dims = readImageDimensions(decoded.buffer, decoded.ext);
+      const externalKey = validateOptionalExternalKey(itemObj.externalKey);
+      const rawTitle = typeof itemObj.title === "string" && itemObj.title.trim() ? itemObj.title.trim() : externalKey ? externalKey.slice(0, MAX_TITLE_LEN) : `Import\xE1lt \xE1bra #${i + 1}`;
+      const meta = validateNoteMetadata(rawTitle, dims.width, dims.height);
+      const itemMode = itemObj.mode !== void 0 ? (() => {
+        if (typeof itemObj.mode !== "string" || !VALID_MODES2.has(itemObj.mode)) {
+          throw new Error(`\xC9rv\xE9nytelen kitakar\xE1si m\xF3d (#${i + 1}).`);
+        }
+        return itemObj.mode;
+      })() : "hide-all-guess-one";
+      let masks;
+      if (cardMode === "recognition") {
+        masks = validateMasks(itemObj.masks === void 0 ? [] : itemObj.masks, "recognition");
+      } else if (itemObj.masks !== void 0) {
+        masks = validateMasks(itemObj.masks, "occlusion");
+      } else {
+        masks = [
+          {
+            id: `m-${import_node_crypto3.default.randomUUID().slice(0, 8)}`,
+            kind: "rect",
+            x: 0.25,
+            y: 0.25,
+            w: 0.5,
+            h: 0.5,
+            groupId: null,
+            order: 0,
+            label: "Kitakar\xE1s (szerkesztend\u0151)"
+          }
+        ];
+      }
+      const recContent = validateRecognitionContent(itemObj.recognitionFields, itemObj.note, {
+        allowEmpty: true
+      });
+      const effectiveNote = cardMode === "recognition" && recContent.recognitionFields.length === 0 && !recContent.note ? meta.title : recContent.note;
+      if (externalKey && (existingExternalKeys.has(externalKey) || seenBatchKeys.has(externalKey))) {
+        preSkippedCount += 1;
+        continue;
+      }
+      if (externalKey) {
+        seenBatchKeys.add(externalKey);
+      }
+      toCreate.push({
+        ...externalKey !== void 0 ? { externalKey } : {},
+        title: meta.title,
+        dataBase64,
+        imageWidth: meta.imageWidth,
+        imageHeight: meta.imageHeight,
+        mode: itemMode,
+        masks,
+        recognitionFields: recContent.recognitionFields,
+        ...effectiveNote !== void 0 ? { note: effectiveNote } : {}
+      });
+    }
+    if (toCreate.length === 0 && preResolvedDeck) {
+      return {
+        deckId: preResolvedDeck.id,
+        createdCount: 0,
+        skippedCount: preSkippedCount,
+        cardIds: []
+      };
+    }
+    const writtenImages = [];
+    try {
+      for (const item of toCreate) {
+        writtenImages.push(writeImageAtomic(dataDir, item.dataBase64));
+      }
+    } catch (error) {
+      for (const img of writtenImages) {
+        deleteImageFile(dataDir, img.imageId, img.ext);
+      }
+      throw error;
+    }
+    const now = clock();
+    let resolvedDeckId = "";
+    let createdCount = 0;
+    let skippedCount = preSkippedCount;
+    const cardIds = [];
+    const unusedWritten = [];
+    try {
+      await store.change((draft) => {
+        let targetDeck;
+        if (explicitDeckId) {
+          targetDeck = draft.decks.find((d) => d.id === explicitDeckId);
+          if (!targetDeck) throw new Error("A kiv\xE1lasztott pakli nem tal\xE1lhat\xF3.");
+        } else if (explicitDeckName) {
+          const lower = explicitDeckName.toLowerCase();
+          targetDeck = draft.decks.find((d) => d.name.trim().toLowerCase() === lower);
+          if (!targetDeck) {
+            targetDeck = {
+              id: import_node_crypto3.default.randomUUID(),
+              name: explicitDeckName,
+              newLimit: draft.settings.defaultNewLimit,
+              createdAt: now,
+              updatedAt: now
+            };
+            draft.decks.push(targetDeck);
+          }
+        } else {
+          targetDeck = draft.decks[0];
+          if (!targetDeck) {
+            targetDeck = {
+              id: import_node_crypto3.default.randomUUID(),
+              name: "\xC1ltal\xE1nos",
+              newLimit: draft.settings.defaultNewLimit,
+              createdAt: now,
+              updatedAt: now
+            };
+            draft.decks.push(targetDeck);
+          }
+        }
+        resolvedDeckId = targetDeck.id;
+        const draftKeys = /* @__PURE__ */ new Set();
+        for (const n of draft.notes) {
+          if (n.deckId === targetDeck.id && n.externalKey) {
+            draftKeys.add(n.externalKey);
+          }
+        }
+        for (let i = 0; i < toCreate.length; i++) {
+          const item = toCreate[i];
+          const img = writtenImages[i];
+          if (item.externalKey && draftKeys.has(item.externalKey)) {
+            skippedCount += 1;
+            unusedWritten.push({ imageId: img.imageId, ext: img.ext });
+            continue;
+          }
+          if (item.externalKey) {
+            draftKeys.add(item.externalKey);
+          }
+          const noteId = import_node_crypto3.default.randomUUID();
+          const itemNow = now + i;
+          const synced = syncNoteCards(null, item.masks, [], targetDeck.id, itemNow, noteId, void 0, cardMode);
+          const nextNote = {
+            id: noteId,
+            deckId: targetDeck.id,
+            title: item.title,
+            imageId: img.imageId,
+            imageExt: img.ext,
+            imageMime: img.mime,
+            imageWidth: item.imageWidth,
+            imageHeight: item.imageHeight,
+            mode: item.mode,
+            ...cardMode === "recognition" ? { cardMode } : {},
+            masks: synced.normalizedMasks,
+            ...cardMode === "recognition" && item.recognitionFields.length > 0 ? { recognitionFields: item.recognitionFields } : {},
+            ...item.note !== void 0 ? { note: item.note } : {},
+            ...item.externalKey !== void 0 ? { externalKey: item.externalKey } : {},
+            createdAt: itemNow,
+            updatedAt: itemNow
+          };
+          draft.notes.push(nextNote);
+          draft.cards.push(...synced.nextCards);
+          createdCount += 1;
+          for (const card of synced.nextCards) {
+            cardIds.push(card.id);
+          }
+        }
+      });
+    } catch (error) {
+      for (const img of writtenImages) {
+        deleteImageFile(dataDir, img.imageId, img.ext);
+      }
+      throw error;
+    }
+    for (const img of unusedWritten) {
+      deleteImageFile(dataDir, img.imageId, img.ext);
+    }
+    if (createdCount > 0) {
+      notify();
+    }
+    return {
+      deckId: resolvedDeckId,
+      createdCount,
+      skippedCount,
+      cardIds
+    };
+  }
   async function flushRemovals() {
     await store.flushPendingImageRemovals();
   }
@@ -3509,6 +3909,7 @@ function createBackendService(dataDir, options = {}) {
     dismissProposal,
     regenerateProposal,
     exportAnki,
+    importBatch,
     flushRemovals,
     abortAllDetections
   };
@@ -3545,6 +3946,7 @@ function activate(ctx) {
     ctx.handle("dismiss-proposal", (input) => service.dismissProposal(input)),
     ctx.handle("regenerate-proposal", (input) => service.regenerateProposal(input)),
     ctx.handle("export-anki", (input) => service.exportAnki(input)),
+    ctx.handle("cards.importBatch", (input) => service.importBatch(input)),
     registerOcclusionAgentContributions(ctx, service)
   ];
   const dispose = () => {
@@ -3558,6 +3960,9 @@ function activate(ctx) {
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
+  IMPORT_BATCH_MAX_ITEMS,
+  IMPORT_BATCH_MAX_TOTAL_BYTES,
+  IMPORT_BATCH_MIN_ITEMS,
   activate,
   createBackendService
 });

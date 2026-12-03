@@ -1,5 +1,6 @@
 import { createSchedule } from "./scheduler.ts";
 import type {
+  CardMode,
   MaskVisualState,
   OcclusionCard,
   OcclusionMask,
@@ -7,6 +8,7 @@ import type {
   OcclusionNote,
   Point,
   PolygonMask,
+  RecognitionField,
   RectMask,
 } from "./types.ts";
 
@@ -20,8 +22,85 @@ export const MAX_MASK_NOTE_LEN = 2000;
 export const MAX_MASK_LABEL_LEN = 200;
 export const MAX_TITLE_LEN = 200;
 export const MAX_IMAGE_DIM = 16384;
+export const RECOGNITION_TARGET_KEY = "recognition";
+export const MAX_RECOGNITION_FIELDS = 20;
+export const MAX_RECOGNITION_LABEL_LEN = 120;
+export const MAX_RECOGNITION_VALUE_LEN = 2000;
+export const MAX_NOTE_TEXT_LEN = 4000;
+export const MAX_EXTERNAL_KEY_LEN = 256;
 
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+export function resolveCardMode(cardMode?: unknown): CardMode {
+  if (cardMode === undefined || cardMode === null || cardMode === "occlusion") {
+    return "occlusion";
+  }
+  if (cardMode === "recognition") {
+    return "recognition";
+  }
+  throw new Error("Érvénytelen kártyamód (csak occlusion vagy recognition engedélyezett).");
+}
+
+export function validateRecognitionContent(
+  rawFields: unknown,
+  rawNote: unknown,
+  options: { allowEmpty?: boolean } = {},
+): { recognitionFields: RecognitionField[]; note?: string } {
+  let recognitionFields: RecognitionField[] = [];
+  if (rawFields !== undefined && rawFields !== null) {
+    if (!Array.isArray(rawFields)) {
+      throw new Error("A felismerés szempontmezők listája érvénytelen.");
+    }
+    if (rawFields.length > MAX_RECOGNITION_FIELDS) {
+      throw new Error(`Legfeljebb ${MAX_RECOGNITION_FIELDS} szempontmező engedélyezett.`);
+    }
+    const cleaned: RecognitionField[] = [];
+    for (let i = 0; i < rawFields.length; i++) {
+      const item = rawFields[i] as Record<string, unknown> | null;
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        throw new Error(`Érvénytelen szempontmező (#${i + 1}).`);
+      }
+      if (typeof item.label !== "string") {
+        throw new Error(`A szempontmező címe szöveg lehet (#${i + 1}).`);
+      }
+      if (typeof item.value !== "string") {
+        throw new Error(`A szempontmező értéke szöveg lehet (#${i + 1}).`);
+      }
+      const label = item.label.trim();
+      const value = item.value.trim();
+      if (label.length > MAX_RECOGNITION_LABEL_LEN) {
+        throw new Error(`A szempontmező címe legfeljebb ${MAX_RECOGNITION_LABEL_LEN} karakter lehet.`);
+      }
+      if (value.length > MAX_RECOGNITION_VALUE_LEN) {
+        throw new Error(`A szempontmező értéke legfeljebb ${MAX_RECOGNITION_VALUE_LEN} karakter lehet.`);
+      }
+      if (value.length > 0) {
+        cleaned.push({ label, value });
+      }
+    }
+    recognitionFields = cleaned;
+  }
+
+  let note: string | undefined;
+  if (rawNote !== undefined && rawNote !== null && rawNote !== "") {
+    if (typeof rawNote !== "string") {
+      throw new Error("A kártya jegyzete szöveg lehet.");
+    }
+    const trimmed = rawNote.trim();
+    if (trimmed.length > MAX_NOTE_TEXT_LEN) {
+      throw new Error(`A kártya jegyzete legfeljebb ${MAX_NOTE_TEXT_LEN} karakter lehet.`);
+    }
+    if (trimmed.length > 0) {
+      note = trimmed;
+    }
+  }
+
+  if (!options.allowEmpty && recognitionFields.length === 0 && !note) {
+    throw new Error("Felismerés módban legalább egy kitöltött szempontmező vagy jegyzet kötelező.");
+  }
+
+  return { recognitionFields, ...(note !== undefined ? { note } : {}) };
+}
 
 export function shoelaceArea(points: readonly Point[]): number {
   if (points.length < 3) return 0;
@@ -107,11 +186,14 @@ export function validateNoteMetadata(
   return { title: trimmed, imageWidth, imageHeight };
 }
 
-export function validateMasks(rawMasks: unknown): OcclusionMask[] {
+export function validateMasks(rawMasks: unknown, cardMode: CardMode = "occlusion"): OcclusionMask[] {
   if (!Array.isArray(rawMasks)) {
     throw new Error("A maszkok listája érvénytelen.");
   }
-  if (rawMasks.length < MIN_MASKS) {
+  if (cardMode === "recognition" && rawMasks.length === 0) {
+    return [];
+  }
+  if (cardMode !== "recognition" && rawMasks.length < MIN_MASKS) {
     throw new Error("Legalább 1 maszk szükséges a mentéshez.");
   }
   if (rawMasks.length > MAX_MASKS) {
@@ -255,9 +337,10 @@ export function syncNoteCards(
   now: number,
   noteId?: string,
   idFactory: () => string = defaultCardId,
+  cardMode?: CardMode,
 ): { normalizedMasks: OcclusionMask[]; nextCards: OcclusionCard[] } {
   const resolvedNoteId = noteId ?? oldNote?.id ?? "";
-  const normalizedMasks = normalizeMaskGroups(nextMasks);
+  const effectiveCardMode: CardMode = cardMode ?? resolveCardMode(oldNote?.cardMode);
 
   // Map existing cards for this note by targetKey
   const existingByKey = new Map<string, OcclusionCard>();
@@ -266,6 +349,28 @@ export function syncNoteCards(
       existingByKey.set(card.targetKey, card);
     }
   }
+
+  if (effectiveCardMode === "recognition") {
+    const existingRecog = existingByKey.get(RECOGNITION_TARGET_KEY);
+    const recogCard: OcclusionCard = existingRecog
+      ? {
+          ...existingRecog,
+          deckId,
+          noteId: resolvedNoteId || existingRecog.noteId,
+          schedule: { ...existingRecog.schedule },
+        }
+      : {
+          id: idFactory(),
+          noteId: resolvedNoteId,
+          deckId,
+          targetKey: RECOGNITION_TARGET_KEY,
+          schedule: createSchedule(now),
+          createdAt: now,
+        };
+    return { normalizedMasks: [], nextCards: [recogCard] };
+  }
+
+  const normalizedMasks = normalizeMaskGroups(nextMasks);
 
   // Previous mask -> old targetKey and old groupId
   const oldMaskById = new Map<string, OcclusionMask>();

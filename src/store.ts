@@ -192,6 +192,17 @@ function parseAndValidateStoreJson(raw: string): StoreState {
   const cloned = structuredClone(obj) as unknown as StoreState;
   cloned.aiSettings = aiSettings;
   cloned.proposals = Array.isArray(cloned.proposals) ? cloned.proposals : [];
+  for (const note of cloned.notes) {
+    if (
+      note &&
+      typeof note === "object" &&
+      note.cardMode !== undefined &&
+      note.cardMode !== "occlusion" &&
+      note.cardMode !== "recognition"
+    ) {
+      throw new Error(`Invalid note cardMode: ${String(note.cardMode)}`);
+    }
+  }
   return cloned;
 }
 

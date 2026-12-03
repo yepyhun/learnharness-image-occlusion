@@ -1,13 +1,30 @@
 import type { PluginFrontendContext } from "learnharness-plugin-api";
-import type { ImageMime, ImagePayload } from "./types.ts";
+import type { HostPdfDocumentsApi, ImageMime, ImagePayload } from "./types.ts";
 
 export const MAX_CLIENT_DIMENSION = 2400;
 export const MAX_RAW_GIF_BYTES = 4 * 1024 * 1024;
 export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 export const MAX_UPLOAD_BASE64 = 14_000_000;
+export const MAX_BATCH_DROP_FILES = 30;
+export const MAX_PDF_IMPORT_PAGES = 20;
+export const MAX_PDF_BYTES = 25 * 1024 * 1024;
 const DEFAULT_CACHE_MAX_ENTRIES = 60;
 
-const ALLOWED_INPUT_MIMES = new Set<string>(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+export const ALLOWED_INPUT_MIMES = new Set<string>(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+export const PDF_MIME = "application/pdf";
+const ALLOWED_IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
+
+export interface BatchDropValidationError {
+  fileName: string;
+  reason: string;
+}
+
+export interface BatchDropClassification {
+  images: File[];
+  pdfs: File[];
+  errors: BatchDropValidationError[];
+  truncatedCount: number;
+}
 
 export interface PreparedImage {
   base64: string;
@@ -69,14 +86,191 @@ export function extractImageFileFromClipboard(event: ClipboardEvent): File | nul
   return null;
 }
 
-export function extractImageFileFromDrop(event: DragEvent): File | null {
-  const files = event.dataTransfer?.files;
-  if (!files || files.length === 0) return null;
-  for (let i = 0; i < files.length; i++) {
-    const file = files[i];
-    if (file && file.type.startsWith("image/")) return file;
+export function isPdfFile(file: Pick<File, "type" | "name">): boolean {
+  if (file.type === PDF_MIME) return true;
+  return !file.type && /\.pdf$/i.test(file.name);
+}
+
+export function isAllowedImageFile(file: Pick<File, "type" | "name">): boolean {
+  if (file.type) {
+    return ALLOWED_INPUT_MIMES.has(file.type);
   }
-  return files[0] ?? null;
+  return ALLOWED_IMAGE_EXT_RE.test(file.name);
+}
+
+export function classifyDroppedFiles(
+  rawFiles: ArrayLike<File> | readonly File[] | null | undefined,
+  maxFiles = MAX_BATCH_DROP_FILES,
+): BatchDropClassification {
+  const images: File[] = [];
+  const pdfs: File[] = [];
+  const errors: BatchDropValidationError[] = [];
+  if (!rawFiles || rawFiles.length === 0) {
+    return { images, pdfs, errors, truncatedCount: 0 };
+  }
+
+  const total = rawFiles.length;
+  const limit = Math.max(1, Math.trunc(maxFiles));
+  const truncatedCount = Math.max(0, total - limit);
+  if (truncatedCount > 0) {
+    errors.push({
+      fileName: "(túllépés)",
+      reason: `Egyszerre legfeljebb ${limit} fájl dobható be — ${truncatedCount} fájl kihagyva.`,
+    });
+  }
+
+  const count = Math.min(total, limit);
+  for (let i = 0; i < count; i++) {
+    const file = rawFiles[i];
+    if (!file) continue;
+    const name = file.name || `fájl #${i + 1}`;
+    if (typeof file.size !== "number" || file.size <= 0) {
+      errors.push({ fileName: name, reason: "Üres fájl (0 bájt)." });
+      continue;
+    }
+    if (isPdfFile(file)) {
+      if (file.size > MAX_PDF_BYTES) {
+        errors.push({ fileName: name, reason: "A PDF fájl mérete meghaladja a 25 MiB korlátot." });
+      } else {
+        pdfs.push(file);
+      }
+      continue;
+    }
+    if (isAllowedImageFile(file)) {
+      if (file.size > MAX_UPLOAD_BYTES) {
+        errors.push({ fileName: name, reason: "A képfájl mérete meghaladja a 10 MiB korlátot." });
+      } else {
+        images.push(file);
+      }
+      continue;
+    }
+    errors.push({
+      fileName: name,
+      reason: `Nem támogatott fájltípus (${file.type || "ismeretlen"}). Csak PNG, JPEG, WebP, GIF vagy PDF engedélyezett.`,
+    });
+  }
+
+  return { images, pdfs, errors, truncatedCount };
+}
+
+export function extractImageFilesFromDrop(event: Pick<DragEvent, "dataTransfer">): File[] {
+  return classifyDroppedFiles(event.dataTransfer?.files, MAX_BATCH_DROP_FILES).images;
+}
+
+export function extractImageFileFromDrop(event: Pick<DragEvent, "dataTransfer">): File | null {
+  return extractImageFilesFromDrop(event)[0] ?? null;
+}
+
+export function getPdfDocumentsApi(documents: unknown): {
+  pdfInfo: NonNullable<HostPdfDocumentsApi["pdfInfo"]>;
+  renderPdfPage: NonNullable<HostPdfDocumentsApi["renderPdfPage"]>;
+} | null {
+  if (!documents || typeof documents !== "object") return null;
+  const rec = documents as HostPdfDocumentsApi;
+  if (typeof rec.pdfInfo !== "function" || typeof rec.renderPdfPage !== "function") {
+    return null;
+  }
+  return {
+    pdfInfo: rec.pdfInfo.bind(rec),
+    renderPdfPage: rec.renderPdfPage.bind(rec),
+  };
+}
+
+export function parsePdfPageRange(
+  spec: string,
+  pageCount: number,
+  maxPages = MAX_PDF_IMPORT_PAGES,
+): number[] {
+  if (!Number.isInteger(pageCount) || pageCount < 1) {
+    throw new Error("A PDF oldalszáma érvénytelen.");
+  }
+  const trimmed = spec.trim();
+  if (!trimmed) {
+    throw new Error("Adj meg legalább egy oldalszámot vagy tartományt (pl. 1, 3-5).");
+  }
+
+  const tokens = trimmed.split(/[\s,;]+/).filter(Boolean);
+  if (tokens.length === 0) {
+    throw new Error("Adj meg legalább egy oldalszámot vagy tartományt (pl. 1, 3-5).");
+  }
+
+  const seen = new Set<number>();
+  const pages: number[] = [];
+
+  const addPage = (page: number) => {
+    if (page < 1 || page > pageCount) {
+      throw new Error(`A(z) ${page}. oldal kívül esik a dokumentum tartományán (1–${pageCount}).`);
+    }
+    if (!seen.has(page)) {
+      seen.add(page);
+      pages.push(page);
+      if (pages.length > maxPages) {
+        throw new Error(`Egyszerre legfeljebb ${maxPages} PDF oldal importálható.`);
+      }
+    }
+  };
+
+  for (const token of tokens) {
+    const singleMatch = /^(\d+)$/.exec(token);
+    if (singleMatch) {
+      addPage(Number(singleMatch[1]));
+      continue;
+    }
+    const rangeMatch = /^(\d+)-(\d+)$/.exec(token);
+    if (rangeMatch) {
+      const start = Number(rangeMatch[1]);
+      const end = Number(rangeMatch[2]);
+      if (start < 1 || end < 1 || start > end) {
+        throw new Error(`Érvénytelen oldaltartomány: „${token}” (helyes sorrend: pl. 3-5).`);
+      }
+      if (end > pageCount) {
+        throw new Error(`A(z) „${token}” tartomány meghaladja a dokumentum oldalszámát (1–${pageCount}).`);
+      }
+      for (let p = start; p <= end; p++) {
+        addPage(p);
+      }
+      continue;
+    }
+    throw new Error(`Érvénytelen oldalformátum: „${token}” (használj számokat és kötőjelet, pl. 1, 3-5).`);
+  }
+
+  if (pages.length === 0) {
+    throw new Error("Adj meg legalább egy érvényes oldalt.");
+  }
+  return pages;
+}
+
+export function pngBase64ToBlob(dataBase64: string): Blob {
+  const bytes = base64ToBytes(dataBase64);
+  return new Blob([bytes], { type: "image/png" });
+}
+
+export function partitionBatchItems<T extends { decodedBytes: number }>(
+  items: readonly T[],
+  maxItems = 10,
+  maxBytes = 12 * 1024 * 1024,
+): T[][] {
+  const chunks: T[][] = [];
+  let current: T[] = [];
+  let currentBytes = 0;
+
+  for (const item of items) {
+    const itemBytes = Math.max(0, item.decodedBytes);
+    if (
+      current.length > 0 &&
+      (current.length >= maxItems || currentBytes + itemBytes > maxBytes)
+    ) {
+      chunks.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(item);
+    currentBytes += itemBytes;
+  }
+  if (current.length > 0) {
+    chunks.push(current);
+  }
+  return chunks;
 }
 
 export async function prepareImageForUpload(file: Blob): Promise<PreparedImage> {

@@ -4,7 +4,7 @@ import type {
   PluginSettingsRow,
   PluginWidgetHandle,
 } from "learnharness-plugin-api";
-import { openEditorSurface } from "./editor.ts";
+import { openBatchImageImportDialog, openEditorSurface, openPdfImportDialog } from "./editor.ts";
 import {
   ICON_DOWNLOAD,
   ICON_OCCLUSION,
@@ -14,7 +14,7 @@ import {
   ICON_SETTINGS,
   ICON_TRASH,
 } from "./icons.ts";
-import { base64ToBytes, ImageUrlCache, type AcquiredImageUrl } from "./image-client.ts";
+import { base64ToBytes, classifyDroppedFiles, ImageUrlCache, type AcquiredImageUrl } from "./image-client.ts";
 import { openReviewSurface } from "./review.ts";
 import { createProposalToolRenderer, type StudioIntent } from "./tool-card.ts";
 import type {
@@ -401,7 +401,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
       }
     }
 
-    const openNewNote = () => {
+    const openNewNote = (initialFile?: File | null) => {
       const state = snapshot;
       if (!state) return;
       if (state.decks.length === 0) {
@@ -415,6 +415,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
               imageCache,
               decks: snapshot.decks,
               defaultDeckId: newDeckId,
+              initialFile: initialFile ?? null,
               aiSettings: snapshot.aiSettings,
               onSaved: (nextState) => publish(nextState),
             });
@@ -429,10 +430,120 @@ export function activate(ctx: PluginFrontendContext): () => void {
         imageCache,
         decks: state.decks,
         defaultDeckId: selectedDeckId ?? state.decks[0]?.id,
+        initialFile: initialFile ?? null,
         aiSettings: state.aiSettings,
         onSaved: (nextState) => publish(nextState),
       });
     };
+
+    const studioFileInput = el("input");
+    studioFileInput.type = "file";
+    studioFileInput.accept = "image/png,image/jpeg,image/webp,image/gif,application/pdf";
+    studioFileInput.multiple = true;
+    studioFileInput.hidden = true;
+    root.append(studioFileInput);
+
+    const handleStudioFiles = (rawFiles: FileList | readonly File[] | null | undefined) => {
+      const state = snapshot;
+      if (!state) return;
+      errorEl.textContent = "";
+      statusEl.textContent = "";
+      const classified = classifyDroppedFiles(rawFiles);
+
+      if (classified.images.length === 0 && classified.pdfs.length === 0) {
+        if (classified.errors.length > 0) {
+          errorEl.textContent = classified.errors.map((e) => `${e.fileName}: ${e.reason}`).join("\n");
+        }
+        return;
+      }
+
+      if (classified.pdfs.length > 0 && classified.images.length === 0) {
+        const pdfFile = classified.pdfs[0]!;
+        const extraErrors = [...classified.errors];
+        if (classified.pdfs.length > 1) {
+          extraErrors.push({
+            fileName: "(PDF)",
+            reason: `Egyszerre 1 PDF importálható — ${classified.pdfs.length - 1} további PDF kihagyva.`,
+          });
+        }
+        openPdfImportDialog({
+          ctx,
+          parentSignal: signal,
+          decks: state.decks,
+          defaultDeckId: selectedDeckId ?? state.decks[0]?.id,
+          file: pdfFile,
+          initialErrors: extraErrors,
+          onImported: (nextState, summary) => {
+            publish(nextState);
+            if (!signal.aborted) statusEl.textContent = summary;
+          },
+        });
+        return;
+      }
+
+      if (classified.images.length === 1 && classified.pdfs.length === 0) {
+        if (classified.errors.length > 0) {
+          errorEl.textContent = classified.errors.map((e) => `${e.fileName}: ${e.reason}`).join("\n");
+        }
+        openNewNote(classified.images[0]!);
+        return;
+      }
+
+      const allErrors = [...classified.errors];
+      for (const skippedPdf of classified.pdfs) {
+        allErrors.push({
+          fileName: skippedPdf.name,
+          reason: "Vegyes kép+PDF dropnál a PDF-et külön húzd be az oldalválasztóhoz.",
+        });
+      }
+      openBatchImageImportDialog({
+        ctx,
+        parentSignal: signal,
+        decks: state.decks,
+        defaultDeckId: selectedDeckId ?? state.decks[0]?.id,
+        files: classified.images,
+        validationErrors: allErrors,
+        onImported: (nextState, summary) => {
+          publish(nextState);
+          if (!signal.aborted) statusEl.textContent = summary;
+        },
+      });
+    };
+
+    studioFileInput.addEventListener(
+      "change",
+      () => {
+        const files = studioFileInput.files ? Array.from(studioFileInput.files) : [];
+        studioFileInput.value = "";
+        if (files.length > 0) handleStudioFiles(files);
+      },
+      { signal },
+    );
+
+    root.addEventListener(
+      "dragover",
+      (event) => {
+        event.preventDefault();
+        root.classList.add("is-dragover");
+      },
+      { signal },
+    );
+    root.addEventListener(
+      "dragleave",
+      () => {
+        root.classList.remove("is-dragover");
+      },
+      { signal },
+    );
+    root.addEventListener(
+      "drop",
+      (event) => {
+        event.preventDefault();
+        root.classList.remove("is-dragover");
+        handleStudioFiles(event.dataTransfer?.files);
+      },
+      { signal },
+    );
 
     const openEditNote = (note: OcclusionNote) => {
       if (!snapshot) return;
@@ -545,8 +656,12 @@ export function activate(ctx: PluginFrontendContext): () => void {
       }
     };
 
-    const btnNewNote = mountHostButton(primaryActions, "Új kártya", openNewNote, signal, {
+    const btnNewNote = mountHostButton(primaryActions, "Új kártya", () => openNewNote(), signal, {
       variant: "default",
+      icon: ICON_PLUS,
+    });
+    mountHostButton(primaryActions, "PDF / Kötegelt import", () => studioFileInput.click(), signal, {
+      variant: "outline",
       icon: ICON_PLUS,
     });
     const btnReview = mountHostButton(primaryActions, "Ismétlés", () => startReview("fsrs"), signal, {
@@ -785,7 +900,12 @@ export function activate(ctx: PluginFrontendContext): () => void {
         const body = el("div", "io-note-body");
         const titleEl = el("h3", "io-note-title", note.title);
         const cardCount = cardsByNote.get(note.id) ?? 0;
-        const modeText = note.mode === "hide-all-guess-one" ? "Mindet takar" : "Egyet takar";
+        const modeText =
+          note.cardMode === "recognition"
+            ? "Felismerés (0 maszk)"
+            : note.mode === "hide-all-guess-one"
+              ? "Mindet takar"
+              : "Egyet takar";
         const deckLabel = deckNameById.get(note.deckId) ?? "";
         const meta = el("p", "io-muted", `${deckLabel ? deckLabel + " · " : ""}${cardCount} kártya · ${modeText}`);
 

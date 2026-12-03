@@ -6,7 +6,15 @@ import type {
 } from "learnharness-plugin-api";
 import { registerOcclusionAgentContributions } from "./agent-tools.ts";
 import { buildAnkiExportZip } from "./anki-export.ts";
-import { MAX_TITLE_LEN, syncNoteCards, validateMasks, validateNoteMetadata } from "./geometry.ts";
+import {
+  MAX_EXTERNAL_KEY_LEN,
+  MAX_TITLE_LEN,
+  resolveCardMode,
+  syncNoteCards,
+  validateMasks,
+  validateNoteMetadata,
+  validateRecognitionContent,
+} from "./geometry.ts";
 import { resolveImageSource, type ResolveImageSourceInput } from "./image-sources.ts";
 import {
   decodeAndValidateBase64Image,
@@ -28,6 +36,7 @@ import { isImageReferenced, JsonStore, pruneProposals } from "./store.ts";
 import type {
   AiSettings,
   CancelDetectResult,
+  CardMode,
   CommitProposalInput,
   CommitProposalResult,
   DeckStats,
@@ -41,10 +50,13 @@ import type {
   ImageExt,
   ImageMime,
   ImagePayload,
+  ImportBatchInput,
+  ImportBatchResult,
   ListVisionModelsResult,
   NextReviewResult,
   OcclusionCard,
   OcclusionDeck,
+  OcclusionMask,
   OcclusionMode,
   OcclusionNote,
   OcclusionProposal,
@@ -53,6 +65,7 @@ import type {
   ProposalToolDetails,
   RateCardResult,
   Rating,
+  RecognitionField,
   RegenerateProposalInput,
   RegenerateProposalResult,
   SaveNoteInput,
@@ -69,6 +82,24 @@ import {
 
 const MAX_TICKETS = 200;
 const VALID_MODES = new Set<OcclusionMode>(["hide-all-guess-one", "hide-one-guess-one"]);
+const ALLOWED_IMPORT_MIMES = new Set<ImageMime>(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+export const IMPORT_BATCH_MIN_ITEMS = 1;
+export const IMPORT_BATCH_MAX_ITEMS = 10;
+export const IMPORT_BATCH_MAX_TOTAL_BYTES = 12 * 1024 * 1024;
+const IMPORT_BATCH_MAX_RAW_BASE64 = 17_000_000;
+
+function validateOptionalExternalKey(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  if (typeof raw !== "string") {
+    throw new Error("Az externalKey csak szöveg lehet.");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length > MAX_EXTERNAL_KEY_LEN || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error(`Érvénytelen externalKey (1–${MAX_EXTERNAL_KEY_LEN} nyomtatható karakter).`);
+  }
+  return trimmed;
+}
 
 interface ActiveTicket {
   cardId: string;
@@ -411,7 +442,12 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
     if (typeof input.deckId !== "string" || !input.deckId) {
       throw new Error("A pakli kiválasztása kötelező.");
     }
-    if (!VALID_MODES.has(input.mode)) {
+    const cardMode: CardMode = resolveCardMode(input.cardMode);
+    const resolvedMode: OcclusionMode =
+      input.mode === undefined && cardMode === "recognition"
+        ? "hide-all-guess-one"
+        : input.mode;
+    if (!VALID_MODES.has(resolvedMode)) {
       throw new Error("Érvénytelen kitakarási mód.");
     }
 
@@ -420,7 +456,14 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
         ? input.proposalId.trim()
         : undefined;
 
-    const normalizedMasks = validateMasks(input.masks);
+    const rawMasks = cardMode === "recognition" && input.masks === undefined ? [] : input.masks;
+    const normalizedMasks = validateMasks(rawMasks, cardMode);
+    const recContent =
+      cardMode === "recognition"
+        ? validateRecognitionContent(input.recognitionFields, input.note)
+        : validateRecognitionContent(undefined, input.note, { allowEmpty: true });
+    const externalKey = validateOptionalExternalKey(input.externalKey);
+
     const current = store.getState();
     const deck = current.decks.find((d) => d.id === input.deckId);
     if (!deck) throw new Error("A kiválasztott pakli nem található.");
@@ -499,7 +542,16 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
         }
 
         const existingNoteCards = draft.cards.filter((c) => c.noteId === noteId);
-        const synced = syncNoteCards(prevNote, normalizedMasks, existingNoteCards, input.deckId, now, noteId);
+        const synced = syncNoteCards(
+          prevNote,
+          normalizedMasks,
+          existingNoteCards,
+          input.deckId,
+          now,
+          noteId,
+          undefined,
+          cardMode,
+        );
 
         const imageId = writtenImage
           ? writtenImage.imageId
@@ -527,6 +579,7 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
             ? meta.imageHeight
             : draftProposal!.imageHeight;
 
+        const effectiveExternalKey = externalKey ?? prevNote?.externalKey;
         const nextNote: OcclusionNote = {
           id: noteId,
           deckId: input.deckId,
@@ -536,8 +589,14 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
           imageMime,
           imageWidth,
           imageHeight,
-          mode: input.mode,
+          mode: resolvedMode,
+          ...(cardMode === "recognition" ? { cardMode } : input.cardMode ? { cardMode } : {}),
           masks: synced.normalizedMasks,
+          ...(cardMode === "recognition" && recContent.recognitionFields.length > 0
+            ? { recognitionFields: recContent.recognitionFields }
+            : {}),
+          ...(recContent.note !== undefined ? { note: recContent.note } : {}),
+          ...(effectiveExternalKey !== undefined ? { externalKey: effectiveExternalKey } : {}),
           createdAt: prevNote ? prevNote.createdAt : now,
           updatedAt: now,
         };
@@ -1475,6 +1534,314 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
     };
   }
 
+  async function importBatch(rawInput: unknown): Promise<ImportBatchResult> {
+    const input = asRecord(rawInput, "cards.importBatch") as unknown as ImportBatchInput;
+    const cardMode: CardMode = resolveCardMode(input.cardMode ?? "recognition");
+
+    const explicitDeckId =
+      typeof input.deckId === "string" && input.deckId.trim() ? input.deckId.trim() : undefined;
+    const explicitDeckName =
+      typeof input.deckName === "string" && input.deckName.trim()
+        ? validateDeckName(input.deckName)
+        : undefined;
+
+    if (!Array.isArray(input.items)) {
+      throw new Error("A cards.importBatch 'items' mezője kötelező tömb.");
+    }
+    if (input.items.length < IMPORT_BATCH_MIN_ITEMS || input.items.length > IMPORT_BATCH_MAX_ITEMS) {
+      throw new Error(
+        `A cards.importBatch hívásonként ${IMPORT_BATCH_MIN_ITEMS}–${IMPORT_BATCH_MAX_ITEMS} elemet fogad el.`,
+      );
+    }
+
+    // Pre-check target deck existence if deckId is explicitly specified
+    const preState = store.getState();
+    let preResolvedDeck: OcclusionDeck | undefined;
+    if (explicitDeckId) {
+      preResolvedDeck = preState.decks.find((d) => d.id === explicitDeckId);
+      if (!preResolvedDeck) {
+        throw new Error("A kiválasztott pakli nem található.");
+      }
+    } else if (explicitDeckName) {
+      const lower = explicitDeckName.toLowerCase();
+      preResolvedDeck = preState.decks.find((d) => d.name.trim().toLowerCase() === lower);
+    } else {
+      preResolvedDeck = preState.decks[0];
+    }
+
+    const existingExternalKeys = new Set<string>();
+    if (preResolvedDeck) {
+      for (const n of preState.notes) {
+        if (n.deckId === preResolvedDeck.id && n.externalKey) {
+          existingExternalKeys.add(n.externalKey);
+        }
+      }
+    }
+
+    interface ValidatedBatchItem {
+      externalKey?: string;
+      title: string;
+      dataBase64: string;
+      imageWidth: number;
+      imageHeight: number;
+      mode: OcclusionMode;
+      masks: OcclusionMask[];
+      recognitionFields: RecognitionField[];
+      note?: string;
+    }
+
+    let rawBase64Sum = 0;
+    let totalDecodedBytes = 0;
+    const seenBatchKeys = new Set<string>();
+    const toCreate: ValidatedBatchItem[] = [];
+    let preSkippedCount = 0;
+
+    // Validate ALL items strictly BEFORE writing a single file to disk
+    for (let i = 0; i < input.items.length; i++) {
+      const itemObj = asRecord(input.items[i], `cards.importBatch.items[${i}]`);
+
+      const mimeType = itemObj.mimeType;
+      if (typeof mimeType !== "string" || !ALLOWED_IMPORT_MIMES.has(mimeType as ImageMime)) {
+        throw new Error(
+          `Nem támogatott MIME típus (#${i + 1}): csak image/png, image/jpeg, image/webp vagy image/gif engedélyezett.`,
+        );
+      }
+
+      const dataBase64 = itemObj.dataBase64;
+      if (typeof dataBase64 !== "string" || dataBase64.length === 0) {
+        throw new Error(`Üres vagy érvénytelen dataBase64 (#${i + 1}).`);
+      }
+      rawBase64Sum += dataBase64.length;
+      if (rawBase64Sum > IMPORT_BATCH_MAX_RAW_BASE64) {
+        throw new Error("A batch import összmérete meghaladja a 12 MiB korlátot.");
+      }
+
+      const decoded = decodeAndValidateBase64Image(dataBase64);
+      if (decoded.mime !== mimeType) {
+        throw new Error(
+          `A megadott MIME típus (${mimeType}) nem egyezik a fájl valódi (magic-byte) formátumával (${decoded.mime}) (#${i + 1}).`,
+        );
+      }
+
+      totalDecodedBytes += decoded.buffer.length;
+      if (totalDecodedBytes > IMPORT_BATCH_MAX_TOTAL_BYTES) {
+        throw new Error("A batch import összes dekódolt mérete meghaladja a 12 MiB korlátot.");
+      }
+
+      const dims = readImageDimensions(decoded.buffer, decoded.ext);
+      const externalKey = validateOptionalExternalKey(itemObj.externalKey);
+
+      const rawTitle =
+        typeof itemObj.title === "string" && itemObj.title.trim()
+          ? itemObj.title.trim()
+          : externalKey
+            ? externalKey.slice(0, MAX_TITLE_LEN)
+            : `Importált ábra #${i + 1}`;
+      const meta = validateNoteMetadata(rawTitle, dims.width, dims.height);
+
+      const itemMode: OcclusionMode =
+        itemObj.mode !== undefined
+          ? (() => {
+              if (typeof itemObj.mode !== "string" || !VALID_MODES.has(itemObj.mode as OcclusionMode)) {
+                throw new Error(`Érvénytelen kitakarási mód (#${i + 1}).`);
+              }
+              return itemObj.mode as OcclusionMode;
+            })()
+          : "hide-all-guess-one";
+
+      let masks: OcclusionMask[];
+      if (cardMode === "recognition") {
+        masks = validateMasks(itemObj.masks === undefined ? [] : itemObj.masks, "recognition");
+      } else if (itemObj.masks !== undefined) {
+        masks = validateMasks(itemObj.masks, "occlusion");
+      } else {
+        // Occlusion draft card with 1 editable placeholder mask
+        masks = [
+          {
+            id: `m-${crypto.randomUUID().slice(0, 8)}`,
+            kind: "rect",
+            x: 0.25,
+            y: 0.25,
+            w: 0.5,
+            h: 0.5,
+            groupId: null,
+            order: 0,
+            label: "Kitakarás (szerkesztendő)",
+          },
+        ];
+      }
+
+      const recContent = validateRecognitionContent(itemObj.recognitionFields, itemObj.note, {
+        allowEmpty: true,
+      });
+      // Ensure recognition notes always have non-empty content (fallback to title in note if both empty)
+      const effectiveNote =
+        cardMode === "recognition" && recContent.recognitionFields.length === 0 && !recContent.note
+          ? meta.title
+          : recContent.note;
+
+      // Idempotent externalKey deduplication (against existing deck + within this batch)
+      if (externalKey && (existingExternalKeys.has(externalKey) || seenBatchKeys.has(externalKey))) {
+        preSkippedCount += 1;
+        continue;
+      }
+      if (externalKey) {
+        seenBatchKeys.add(externalKey);
+      }
+
+      toCreate.push({
+        ...(externalKey !== undefined ? { externalKey } : {}),
+        title: meta.title,
+        dataBase64,
+        imageWidth: meta.imageWidth,
+        imageHeight: meta.imageHeight,
+        mode: itemMode,
+        masks,
+        recognitionFields: recContent.recognitionFields,
+        ...(effectiveNote !== undefined ? { note: effectiveNote } : {}),
+      });
+    }
+
+    // Fast-path idempotent return when all items are already present in an existing deck
+    if (toCreate.length === 0 && preResolvedDeck) {
+      return {
+        deckId: preResolvedDeck.id,
+        createdCount: 0,
+        skippedCount: preSkippedCount,
+        cardIds: [],
+      };
+    }
+
+    // Write image files atomically with full rollback on any failure
+    const writtenImages: Array<{ imageId: string; ext: ImageExt; mime: ImageMime }> = [];
+    try {
+      for (const item of toCreate) {
+        writtenImages.push(writeImageAtomic(dataDir, item.dataBase64));
+      }
+    } catch (error) {
+      for (const img of writtenImages) {
+        deleteImageFile(dataDir, img.imageId, img.ext);
+      }
+      throw error;
+    }
+
+    const now = clock();
+    let resolvedDeckId = "";
+    let createdCount = 0;
+    let skippedCount = preSkippedCount;
+    const cardIds: string[] = [];
+    const unusedWritten: Array<{ imageId: string; ext: ImageExt }> = [];
+
+    try {
+      await store.change((draft) => {
+        let targetDeck: OcclusionDeck | undefined;
+        if (explicitDeckId) {
+          targetDeck = draft.decks.find((d) => d.id === explicitDeckId);
+          if (!targetDeck) throw new Error("A kiválasztott pakli nem található.");
+        } else if (explicitDeckName) {
+          const lower = explicitDeckName.toLowerCase();
+          targetDeck = draft.decks.find((d) => d.name.trim().toLowerCase() === lower);
+          if (!targetDeck) {
+            targetDeck = {
+              id: crypto.randomUUID(),
+              name: explicitDeckName,
+              newLimit: draft.settings.defaultNewLimit,
+              createdAt: now,
+              updatedAt: now,
+            };
+            draft.decks.push(targetDeck);
+          }
+        } else {
+          targetDeck = draft.decks[0];
+          if (!targetDeck) {
+            targetDeck = {
+              id: crypto.randomUUID(),
+              name: "Általános",
+              newLimit: draft.settings.defaultNewLimit,
+              createdAt: now,
+              updatedAt: now,
+            };
+            draft.decks.push(targetDeck);
+          }
+        }
+
+        resolvedDeckId = targetDeck.id;
+        const draftKeys = new Set<string>();
+        for (const n of draft.notes) {
+          if (n.deckId === targetDeck.id && n.externalKey) {
+            draftKeys.add(n.externalKey);
+          }
+        }
+
+        for (let i = 0; i < toCreate.length; i++) {
+          const item = toCreate[i]!;
+          const img = writtenImages[i]!;
+          // Re-check inside serialized transaction to eliminate TOCTOU duplicate creation
+          if (item.externalKey && draftKeys.has(item.externalKey)) {
+            skippedCount += 1;
+            unusedWritten.push({ imageId: img.imageId, ext: img.ext });
+            continue;
+          }
+          if (item.externalKey) {
+            draftKeys.add(item.externalKey);
+          }
+
+          const noteId = crypto.randomUUID();
+          const itemNow = now + i;
+          const synced = syncNoteCards(null, item.masks, [], targetDeck.id, itemNow, noteId, undefined, cardMode);
+
+          const nextNote: OcclusionNote = {
+            id: noteId,
+            deckId: targetDeck.id,
+            title: item.title,
+            imageId: img.imageId,
+            imageExt: img.ext,
+            imageMime: img.mime,
+            imageWidth: item.imageWidth,
+            imageHeight: item.imageHeight,
+            mode: item.mode,
+            ...(cardMode === "recognition" ? { cardMode } : {}),
+            masks: synced.normalizedMasks,
+            ...(cardMode === "recognition" && item.recognitionFields.length > 0
+              ? { recognitionFields: item.recognitionFields }
+              : {}),
+            ...(item.note !== undefined ? { note: item.note } : {}),
+            ...(item.externalKey !== undefined ? { externalKey: item.externalKey } : {}),
+            createdAt: itemNow,
+            updatedAt: itemNow,
+          };
+
+          draft.notes.push(nextNote);
+          draft.cards.push(...synced.nextCards);
+          createdCount += 1;
+          for (const card of synced.nextCards) {
+            cardIds.push(card.id);
+          }
+        }
+      });
+    } catch (error) {
+      for (const img of writtenImages) {
+        deleteImageFile(dataDir, img.imageId, img.ext);
+      }
+      throw error;
+    }
+
+    for (const img of unusedWritten) {
+      deleteImageFile(dataDir, img.imageId, img.ext);
+    }
+
+    if (createdCount > 0) {
+      notify();
+    }
+
+    return {
+      deckId: resolvedDeckId,
+      createdCount,
+      skippedCount,
+      cardIds,
+    };
+  }
+
   async function flushRemovals(): Promise<void> {
     await store.flushPendingImageRemovals();
   }
@@ -1500,6 +1867,7 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
     dismissProposal,
     regenerateProposal,
     exportAnki,
+    importBatch,
     flushRemovals,
     abortAllDetections,
   };
@@ -1540,6 +1908,7 @@ export function activate(ctx: PluginBackendContext): () => void {
     ctx.handle("dismiss-proposal", (input) => service.dismissProposal(input)),
     ctx.handle("regenerate-proposal", (input) => service.regenerateProposal(input)),
     ctx.handle("export-anki", (input) => service.exportAnki(input)),
+    ctx.handle("cards.importBatch", (input) => service.importBatch(input)),
     registerOcclusionAgentContributions(ctx, service),
   ];
 

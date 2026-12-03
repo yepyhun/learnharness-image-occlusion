@@ -54,7 +54,73 @@ var MAX_MASK_NOTE_LEN = 2e3;
 var MAX_MASK_LABEL_LEN = 200;
 var MAX_TITLE_LEN = 200;
 var MAX_IMAGE_DIM = 16384;
+var MAX_RECOGNITION_FIELDS = 20;
+var MAX_RECOGNITION_LABEL_LEN = 120;
+var MAX_RECOGNITION_VALUE_LEN = 2e3;
+var MAX_NOTE_TEXT_LEN = 4e3;
 var ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+function resolveCardMode(cardMode) {
+  if (cardMode === void 0 || cardMode === null || cardMode === "occlusion") {
+    return "occlusion";
+  }
+  if (cardMode === "recognition") {
+    return "recognition";
+  }
+  throw new Error("\xC9rv\xE9nytelen k\xE1rtyam\xF3d (csak occlusion vagy recognition enged\xE9lyezett).");
+}
+function validateRecognitionContent(rawFields, rawNote, options = {}) {
+  let recognitionFields = [];
+  if (rawFields !== void 0 && rawFields !== null) {
+    if (!Array.isArray(rawFields)) {
+      throw new Error("A felismer\xE9s szempontmez\u0151k list\xE1ja \xE9rv\xE9nytelen.");
+    }
+    if (rawFields.length > MAX_RECOGNITION_FIELDS) {
+      throw new Error(`Legfeljebb ${MAX_RECOGNITION_FIELDS} szempontmez\u0151 enged\xE9lyezett.`);
+    }
+    const cleaned = [];
+    for (let i = 0; i < rawFields.length; i++) {
+      const item = rawFields[i];
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        throw new Error(`\xC9rv\xE9nytelen szempontmez\u0151 (#${i + 1}).`);
+      }
+      if (typeof item.label !== "string") {
+        throw new Error(`A szempontmez\u0151 c\xEDme sz\xF6veg lehet (#${i + 1}).`);
+      }
+      if (typeof item.value !== "string") {
+        throw new Error(`A szempontmez\u0151 \xE9rt\xE9ke sz\xF6veg lehet (#${i + 1}).`);
+      }
+      const label = item.label.trim();
+      const value = item.value.trim();
+      if (label.length > MAX_RECOGNITION_LABEL_LEN) {
+        throw new Error(`A szempontmez\u0151 c\xEDme legfeljebb ${MAX_RECOGNITION_LABEL_LEN} karakter lehet.`);
+      }
+      if (value.length > MAX_RECOGNITION_VALUE_LEN) {
+        throw new Error(`A szempontmez\u0151 \xE9rt\xE9ke legfeljebb ${MAX_RECOGNITION_VALUE_LEN} karakter lehet.`);
+      }
+      if (value.length > 0) {
+        cleaned.push({ label, value });
+      }
+    }
+    recognitionFields = cleaned;
+  }
+  let note;
+  if (rawNote !== void 0 && rawNote !== null && rawNote !== "") {
+    if (typeof rawNote !== "string") {
+      throw new Error("A k\xE1rtya jegyzete sz\xF6veg lehet.");
+    }
+    const trimmed = rawNote.trim();
+    if (trimmed.length > MAX_NOTE_TEXT_LEN) {
+      throw new Error(`A k\xE1rtya jegyzete legfeljebb ${MAX_NOTE_TEXT_LEN} karakter lehet.`);
+    }
+    if (trimmed.length > 0) {
+      note = trimmed;
+    }
+  }
+  if (!options.allowEmpty && recognitionFields.length === 0 && !note) {
+    throw new Error("Felismer\xE9s m\xF3dban legal\xE1bb egy kit\xF6lt\xF6tt szempontmez\u0151 vagy jegyzet k\xF6telez\u0151.");
+  }
+  return { recognitionFields, ...note !== void 0 ? { note } : {} };
+}
 function shoelaceArea(points) {
   if (points.length < 3) return 0;
   let sum = 0;
@@ -114,11 +180,14 @@ function validateNoteMetadata(title, imageWidth, imageHeight) {
   }
   return { title: trimmed, imageWidth, imageHeight };
 }
-function validateMasks(rawMasks) {
+function validateMasks(rawMasks, cardMode = "occlusion") {
   if (!Array.isArray(rawMasks)) {
     throw new Error("A maszkok list\xE1ja \xE9rv\xE9nytelen.");
   }
-  if (rawMasks.length < MIN_MASKS) {
+  if (cardMode === "recognition" && rawMasks.length === 0) {
+    return [];
+  }
+  if (cardMode !== "recognition" && rawMasks.length < MIN_MASKS) {
     throw new Error("Legal\xE1bb 1 maszk sz\xFCks\xE9ges a ment\xE9shez.");
   }
   if (rawMasks.length > MAX_MASKS) {
@@ -242,8 +311,13 @@ var MAX_CLIENT_DIMENSION = 2400;
 var MAX_RAW_GIF_BYTES = 4 * 1024 * 1024;
 var MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 var MAX_UPLOAD_BASE64 = 14e6;
+var MAX_BATCH_DROP_FILES = 30;
+var MAX_PDF_IMPORT_PAGES = 20;
+var MAX_PDF_BYTES = 25 * 1024 * 1024;
 var DEFAULT_CACHE_MAX_ENTRIES = 60;
 var ALLOWED_INPUT_MIMES = /* @__PURE__ */ new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+var PDF_MIME = "application/pdf";
+var ALLOWED_IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
 function bytesToBase64(bytes) {
   const chunkSize = 32768;
   const parts = [];
@@ -291,14 +365,151 @@ function extractImageFileFromClipboard(event) {
   }
   return null;
 }
-function extractImageFileFromDrop(event) {
-  const files = event.dataTransfer?.files;
-  if (!files || files.length === 0) return null;
-  for (let i = 0; i < files.length; i++) {
-    const file = files[i];
-    if (file && file.type.startsWith("image/")) return file;
+function isPdfFile(file) {
+  if (file.type === PDF_MIME) return true;
+  return !file.type && /\.pdf$/i.test(file.name);
+}
+function isAllowedImageFile(file) {
+  if (file.type) {
+    return ALLOWED_INPUT_MIMES.has(file.type);
   }
-  return files[0] ?? null;
+  return ALLOWED_IMAGE_EXT_RE.test(file.name);
+}
+function classifyDroppedFiles(rawFiles, maxFiles = MAX_BATCH_DROP_FILES) {
+  const images = [];
+  const pdfs = [];
+  const errors = [];
+  if (!rawFiles || rawFiles.length === 0) {
+    return { images, pdfs, errors, truncatedCount: 0 };
+  }
+  const total = rawFiles.length;
+  const limit = Math.max(1, Math.trunc(maxFiles));
+  const truncatedCount = Math.max(0, total - limit);
+  if (truncatedCount > 0) {
+    errors.push({
+      fileName: "(t\xFAll\xE9p\xE9s)",
+      reason: `Egyszerre legfeljebb ${limit} f\xE1jl dobhat\xF3 be \u2014 ${truncatedCount} f\xE1jl kihagyva.`
+    });
+  }
+  const count = Math.min(total, limit);
+  for (let i = 0; i < count; i++) {
+    const file = rawFiles[i];
+    if (!file) continue;
+    const name = file.name || `f\xE1jl #${i + 1}`;
+    if (typeof file.size !== "number" || file.size <= 0) {
+      errors.push({ fileName: name, reason: "\xDCres f\xE1jl (0 b\xE1jt)." });
+      continue;
+    }
+    if (isPdfFile(file)) {
+      if (file.size > MAX_PDF_BYTES) {
+        errors.push({ fileName: name, reason: "A PDF f\xE1jl m\xE9rete meghaladja a 25 MiB korl\xE1tot." });
+      } else {
+        pdfs.push(file);
+      }
+      continue;
+    }
+    if (isAllowedImageFile(file)) {
+      if (file.size > MAX_UPLOAD_BYTES) {
+        errors.push({ fileName: name, reason: "A k\xE9pf\xE1jl m\xE9rete meghaladja a 10 MiB korl\xE1tot." });
+      } else {
+        images.push(file);
+      }
+      continue;
+    }
+    errors.push({
+      fileName: name,
+      reason: `Nem t\xE1mogatott f\xE1jlt\xEDpus (${file.type || "ismeretlen"}). Csak PNG, JPEG, WebP, GIF vagy PDF enged\xE9lyezett.`
+    });
+  }
+  return { images, pdfs, errors, truncatedCount };
+}
+function getPdfDocumentsApi(documents) {
+  if (!documents || typeof documents !== "object") return null;
+  const rec = documents;
+  if (typeof rec.pdfInfo !== "function" || typeof rec.renderPdfPage !== "function") {
+    return null;
+  }
+  return {
+    pdfInfo: rec.pdfInfo.bind(rec),
+    renderPdfPage: rec.renderPdfPage.bind(rec)
+  };
+}
+function parsePdfPageRange(spec, pageCount, maxPages = MAX_PDF_IMPORT_PAGES) {
+  if (!Number.isInteger(pageCount) || pageCount < 1) {
+    throw new Error("A PDF oldalsz\xE1ma \xE9rv\xE9nytelen.");
+  }
+  const trimmed = spec.trim();
+  if (!trimmed) {
+    throw new Error("Adj meg legal\xE1bb egy oldalsz\xE1mot vagy tartom\xE1nyt (pl. 1, 3-5).");
+  }
+  const tokens = trimmed.split(/[\s,;]+/).filter(Boolean);
+  if (tokens.length === 0) {
+    throw new Error("Adj meg legal\xE1bb egy oldalsz\xE1mot vagy tartom\xE1nyt (pl. 1, 3-5).");
+  }
+  const seen = /* @__PURE__ */ new Set();
+  const pages = [];
+  const addPage = (page) => {
+    if (page < 1 || page > pageCount) {
+      throw new Error(`A(z) ${page}. oldal k\xEDv\xFCl esik a dokumentum tartom\xE1ny\xE1n (1\u2013${pageCount}).`);
+    }
+    if (!seen.has(page)) {
+      seen.add(page);
+      pages.push(page);
+      if (pages.length > maxPages) {
+        throw new Error(`Egyszerre legfeljebb ${maxPages} PDF oldal import\xE1lhat\xF3.`);
+      }
+    }
+  };
+  for (const token of tokens) {
+    const singleMatch = /^(\d+)$/.exec(token);
+    if (singleMatch) {
+      addPage(Number(singleMatch[1]));
+      continue;
+    }
+    const rangeMatch = /^(\d+)-(\d+)$/.exec(token);
+    if (rangeMatch) {
+      const start = Number(rangeMatch[1]);
+      const end = Number(rangeMatch[2]);
+      if (start < 1 || end < 1 || start > end) {
+        throw new Error(`\xC9rv\xE9nytelen oldaltartom\xE1ny: \u201E${token}\u201D (helyes sorrend: pl. 3-5).`);
+      }
+      if (end > pageCount) {
+        throw new Error(`A(z) \u201E${token}\u201D tartom\xE1ny meghaladja a dokumentum oldalsz\xE1m\xE1t (1\u2013${pageCount}).`);
+      }
+      for (let p = start; p <= end; p++) {
+        addPage(p);
+      }
+      continue;
+    }
+    throw new Error(`\xC9rv\xE9nytelen oldalform\xE1tum: \u201E${token}\u201D (haszn\xE1lj sz\xE1mokat \xE9s k\xF6t\u0151jelet, pl. 1, 3-5).`);
+  }
+  if (pages.length === 0) {
+    throw new Error("Adj meg legal\xE1bb egy \xE9rv\xE9nyes oldalt.");
+  }
+  return pages;
+}
+function pngBase64ToBlob(dataBase64) {
+  const bytes = base64ToBytes(dataBase64);
+  return new Blob([bytes], { type: "image/png" });
+}
+function partitionBatchItems(items, maxItems = 10, maxBytes = 12 * 1024 * 1024) {
+  const chunks = [];
+  let current = [];
+  let currentBytes = 0;
+  for (const item of items) {
+    const itemBytes = Math.max(0, item.decodedBytes);
+    if (current.length > 0 && (current.length >= maxItems || currentBytes + itemBytes > maxBytes)) {
+      chunks.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(item);
+    currentBytes += itemBytes;
+  }
+  if (current.length > 0) {
+    chunks.push(current);
+  }
+  return chunks;
 }
 async function prepareImageForUpload(file) {
   if (file.type && !ALLOWED_INPUT_MIMES.has(file.type)) {
@@ -697,6 +908,14 @@ var SvgStage = class {
   }
 };
 
+// src/types.ts
+var DEFAULT_RECOGNITION_LABELS = Object.freeze([
+  "M\xF3dszer / kontextus",
+  "L\xE1that\xF3 elemek",
+  "M\u0171k\xF6d\xE9s / \xF6sszef\xFCgg\xE9s",
+  "Kulcspont / megjegyz\xE9s"
+]);
+
 // src/editor.ts
 var MAX_HISTORY = 100;
 function lifetime(...parents) {
@@ -748,6 +967,415 @@ function groupBadgeMap(masks) {
   }
   return map;
 }
+function buildDeckSelector(decks, defaultDeckId) {
+  const field = el("label", "io-field");
+  const select = el("select", "io-input");
+  for (const d of decks) {
+    const opt = el("option", void 0, d.name);
+    opt.value = d.id;
+    select.append(opt);
+  }
+  let newDeckInput = null;
+  if (decks.length === 0) {
+    const createOpt = el("option", void 0, "+ \xDAj pakli l\xE9trehoz\xE1sa");
+    createOpt.value = "__create_new__";
+    select.append(createOpt);
+    select.value = "__create_new__";
+    newDeckInput = el("input", "io-input");
+    newDeckInput.type = "text";
+    newDeckInput.maxLength = 120;
+    newDeckInput.placeholder = "\xDAj pakli neve";
+    newDeckInput.value = "\xC1ltal\xE1nos";
+    field.append(el("span", "io-label", "C\xE9l pakli"), select, newDeckInput);
+  } else {
+    select.value = defaultDeckId && decks.some((d) => d.id === defaultDeckId) ? defaultDeckId : decks[0]?.id ?? "";
+    field.append(el("span", "io-label", "C\xE9l pakli"), select);
+  }
+  return { field, select, newDeckInput };
+}
+function renderErrorList(container, errors) {
+  container.replaceChildren();
+  if (errors.length === 0) {
+    container.hidden = true;
+    return;
+  }
+  container.hidden = false;
+  container.append(el("strong", "io-label", `Kihagyott / hib\xE1s f\xE1jlok (${errors.length}):`));
+  const ul = el("ul", "io-batch-error-list");
+  for (const err of errors) {
+    ul.append(el("li", void 0, `${err.fileName}: ${err.reason}`));
+  }
+  container.append(ul);
+}
+function estimateBase64Bytes(b64) {
+  return Math.floor(b64.length * 3 / 4);
+}
+function openBatchImageImportDialog(options) {
+  const { ctx, parentSignal, decks, defaultDeckId, files, validationErrors = [], onImported } = options;
+  let dialogHandle = null;
+  dialogHandle = ctx.ui.openDialog(
+    {
+      title: `K\xF6tegelt k\xE9pimport (${files.length} k\xE9p)`,
+      content: (container, hostSignal) => {
+        const scope = lifetime(parentSignal, hostSignal, ctx.signal);
+        const signal = scope.signal;
+        const workCtrl = new AbortController();
+        signal.addEventListener("abort", () => workCtrl.abort(), { once: true });
+        const root = el("div", "io-root io-dialog io-batch-dialog");
+        root.append(
+          el("h2", "io-dialog-heading", `K\xF6tegelt k\xE9pimport (${files.length} \xE9rv\xE9nyes k\xE9p)`),
+          el(
+            "p",
+            "io-muted",
+            "Minden k\xE9pf\xE1jlb\xF3l k\xFCl\xF6n k\xE1rtya k\xE9sz\xFCl a kiv\xE1lasztott pakliban. Nagyobb k\xF6tegek automatikusan 10-es csomagokban ker\xFClnek ment\xE9sre."
+          )
+        );
+        const deckSel = buildDeckSelector(decks, defaultDeckId);
+        const modeField = el("label", "io-field");
+        const cardModeSelect = el("select", "io-input");
+        const optRec = el("option", void 0, "Felismer\xE9s (0 maszk, aj\xE1nlott felirat n\xE9lk\xFCli \xE1br\xE1kn\xE1l)");
+        optRec.value = "recognition";
+        const optOcc = el("option", void 0, "Kitakar\xE1s (szerkeszthet\u0151 piszkozat)");
+        optOcc.value = "occlusion";
+        cardModeSelect.append(optRec, optOcc);
+        cardModeSelect.value = "recognition";
+        modeField.append(el("span", "io-label", "K\xE1rtyam\xF3d"), cardModeSelect);
+        const sharedNoteField = el("label", "io-field");
+        const sharedNoteInput = el("textarea", "io-input io-textarea");
+        sharedNoteInput.rows = 2;
+        sharedNoteInput.maxLength = MAX_NOTE_TEXT_LEN;
+        sharedNoteInput.placeholder = "Opcion\xE1lis k\xF6z\xF6s megjegyz\xE9s minden import\xE1lt k\xE1rty\xE1hoz\u2026";
+        sharedNoteField.append(el("span", "io-label", "K\xF6z\xF6s jegyzet (opcion\xE1lis)"), sharedNoteInput);
+        const errListBox = el("div", "io-batch-errors");
+        renderErrorList(errListBox, validationErrors);
+        const progressEl = el("p", "io-muted io-batch-progress");
+        const errorEl = el("p", "io-error");
+        errorEl.setAttribute("role", "alert");
+        const actions = el("div", "io-actions");
+        const btnImport = el("button", "io-btn io-btn-primary", `Import\xE1l\xE1s (${files.length} k\xE9p)`);
+        btnImport.type = "button";
+        btnImport.disabled = files.length === 0;
+        const btnCancel = el("button", "io-btn", "M\xE9gse");
+        btnCancel.type = "button";
+        actions.append(btnImport, btnCancel);
+        root.append(deckSel.field, modeField, sharedNoteField, errListBox, progressEl, errorEl, actions);
+        container.append(root);
+        let running = false;
+        const runtimeErrors = [...validationErrors];
+        btnCancel.addEventListener(
+          "click",
+          () => {
+            workCtrl.abort();
+            dialogHandle?.dispose();
+          },
+          { signal }
+        );
+        btnImport.addEventListener(
+          "click",
+          async () => {
+            if (running || files.length === 0 || signal.aborted) return;
+            running = true;
+            btnImport.disabled = true;
+            errorEl.textContent = "";
+            try {
+              const chosenCardMode = cardModeSelect.value;
+              const sharedNote = sharedNoteInput.value.trim();
+              const preparedItems = [];
+              for (let i = 0; i < files.length; i++) {
+                if (workCtrl.signal.aborted || signal.aborted) return;
+                const file = files[i];
+                progressEl.textContent = `K\xE9pek el\u0151k\xE9sz\xEDt\xE9se: ${i + 1} / ${files.length} (${file.name})\u2026`;
+                try {
+                  const prep = await prepareImageForUpload(file);
+                  URL.revokeObjectURL(prep.previewUrl);
+                  if (workCtrl.signal.aborted || signal.aborted) return;
+                  const cleanTitle = file.name.replace(/\.[^.]+$/, "").trim().slice(0, 200) || `\xC1bra #${i + 1}`;
+                  preparedItems.push({
+                    decodedBytes: estimateBase64Bytes(prep.base64),
+                    item: {
+                      title: cleanTitle,
+                      mimeType: prep.mime,
+                      dataBase64: prep.base64,
+                      ...sharedNote ? { note: sharedNote } : {}
+                    }
+                  });
+                } catch (cause) {
+                  runtimeErrors.push({
+                    fileName: file.name,
+                    reason: cause instanceof Error ? cause.message : String(cause)
+                  });
+                  renderErrorList(errListBox, runtimeErrors);
+                }
+              }
+              if (preparedItems.length === 0) {
+                throw new Error("Egyetlen \xE9rv\xE9nyes k\xE9p sem volt feldolgozhat\xF3.");
+              }
+              const chunks = partitionBatchItems(preparedItems, 10, 12 * 1024 * 1024);
+              let resolvedDeckId = deckSel.select.value !== "__create_new__" ? deckSel.select.value : void 0;
+              const deckName = deckSel.select.value === "__create_new__" ? deckSel.newDeckInput?.value.trim() || "\xC1ltal\xE1nos" : void 0;
+              let totalCreated = 0;
+              let totalSkipped = 0;
+              for (let c = 0; c < chunks.length; c++) {
+                if (workCtrl.signal.aborted || signal.aborted) return;
+                const chunk = chunks[c];
+                progressEl.textContent = `Ment\xE9s (${c + 1} / ${chunks.length}. csomag, ${chunk.length} k\xE9p)\u2026`;
+                const res = await ctx.call("cards.importBatch", {
+                  ...resolvedDeckId ? { deckId: resolvedDeckId } : { deckName },
+                  cardMode: chosenCardMode,
+                  items: chunk.map((entry) => entry.item)
+                });
+                resolvedDeckId = res.deckId;
+                totalCreated += res.createdCount;
+                totalSkipped += res.skippedCount;
+              }
+              if (workCtrl.signal.aborted || signal.aborted) return;
+              const freshState = await ctx.call("get-state");
+              if (signal.aborted) return;
+              const summary = runtimeErrors.length > 0 ? `K\xF6tegelt import k\xE9sz: ${totalCreated} k\xE1rtya l\xE9trehozva, ${totalSkipped} kihagyva (${runtimeErrors.length} hib\xE1s f\xE1jl).` : `K\xF6tegelt import k\xE9sz: ${totalCreated} k\xE1rtya l\xE9trehozva.`;
+              onImported(freshState, summary);
+              dialogHandle?.dispose();
+            } catch (cause) {
+              if (!signal.aborted && !workCtrl.signal.aborted) {
+                errorEl.textContent = cause instanceof Error ? cause.message : String(cause);
+                progressEl.textContent = "";
+              }
+            } finally {
+              running = false;
+              if (!signal.aborted) btnImport.disabled = false;
+            }
+          },
+          { signal }
+        );
+        return () => {
+          workCtrl.abort();
+          scope.abort();
+          root.remove();
+        };
+      }
+    },
+    { signal: parentSignal }
+  );
+  return dialogHandle;
+}
+function openPdfImportDialog(options) {
+  const {
+    ctx,
+    parentSignal,
+    decks,
+    defaultDeckId,
+    file,
+    initialErrors = [],
+    onSinglePageRendered,
+    onImported
+  } = options;
+  let dialogHandle = null;
+  dialogHandle = ctx.ui.openDialog(
+    {
+      title: `PDF oldal import\xE1l\xE1sa \u2014 ${file.name}`,
+      content: (container, hostSignal) => {
+        const scope = lifetime(parentSignal, hostSignal, ctx.signal);
+        const signal = scope.signal;
+        const workCtrl = new AbortController();
+        signal.addEventListener("abort", () => workCtrl.abort(), { once: true });
+        const root = el("div", "io-root io-dialog io-pdf-dialog");
+        const heading = el("h2", "io-dialog-heading", "PDF oldal import\xE1l\xE1sa");
+        const infoEl = el("p", "io-muted", "PDF inform\xE1ci\xF3k beolvas\xE1sa\u2026");
+        const formWrap = el("div", "io-pdf-form");
+        formWrap.hidden = true;
+        const rangeField = el("label", "io-field");
+        const rangeInput = el("input", "io-input");
+        rangeInput.type = "text";
+        rangeInput.placeholder = `pl. 1, 3-5 (max. ${MAX_PDF_IMPORT_PAGES} oldal)`;
+        rangeInput.value = "1";
+        rangeField.append(el("span", "io-label", "Oldalak / tartom\xE1ny"), rangeInput);
+        const scaleField = el("label", "io-field");
+        const scaleSelect = el("select", "io-input");
+        for (const [val, label] of [
+          ["1", "1.0\xD7 (gyors)"],
+          ["1.5", "1.5\xD7 (aj\xE1nlott)"],
+          ["2", "2.0\xD7 (nagy felbont\xE1s)"]
+        ]) {
+          const opt = el("option", void 0, label);
+          opt.value = val;
+          scaleSelect.append(opt);
+        }
+        scaleSelect.value = "1.5";
+        scaleField.append(el("span", "io-label", "Raszteriz\xE1l\xE1si felbont\xE1s (scale)"), scaleSelect);
+        const deckSel = buildDeckSelector(decks, defaultDeckId);
+        const modeField = el("label", "io-field");
+        const cardModeSelect = el("select", "io-input");
+        const optRec = el("option", void 0, "Felismer\xE9s (0 maszk, aj\xE1nlott)");
+        optRec.value = "recognition";
+        const optOcc = el("option", void 0, "Kitakar\xE1s (szerkeszthet\u0151 piszkozat)");
+        optOcc.value = "occlusion";
+        cardModeSelect.append(optRec, optOcc);
+        cardModeSelect.value = "recognition";
+        modeField.append(el("span", "io-label", "T\xF6bboldalas batch k\xE1rtyam\xF3d"), cardModeSelect);
+        const batchMetaHint = el(
+          "p",
+          "io-muted",
+          onSinglePageRendered ? "1 oldal kiv\xE1laszt\xE1sakor k\xF6zvetlen\xFCl a St\xFAdi\xF3 szerkeszt\u0151ben ny\xEDlik meg; t\xF6bb oldaln\xE1l k\xF6tegelt ment\xE9s t\xF6rt\xE9nik." : "A kiv\xE1lasztott oldalak PNG k\xE9pk\xE9nt ment\u0151dnek a v\xE1lasztott pakliba."
+        );
+        formWrap.append(rangeField, scaleField, deckSel.field, modeField, batchMetaHint);
+        const errListBox = el("div", "io-batch-errors");
+        renderErrorList(errListBox, initialErrors);
+        const progressEl = el("p", "io-muted io-batch-progress");
+        const errorEl = el("p", "io-error");
+        errorEl.setAttribute("role", "alert");
+        const actions = el("div", "io-actions");
+        const btnImport = el("button", "io-btn io-btn-primary", "Oldalak import\xE1l\xE1sa");
+        btnImport.type = "button";
+        btnImport.disabled = true;
+        const btnCancel = el("button", "io-btn", "M\xE9gse");
+        btnCancel.type = "button";
+        actions.append(btnImport, btnCancel);
+        root.append(heading, infoEl, formWrap, errListBox, progressEl, errorEl, actions);
+        container.append(root);
+        btnCancel.addEventListener(
+          "click",
+          () => {
+            workCtrl.abort();
+            dialogHandle?.dispose();
+          },
+          { signal }
+        );
+        const pdfApi = getPdfDocumentsApi(ctx.documents);
+        if (!pdfApi) {
+          infoEl.textContent = "";
+          errorEl.textContent = "A PDF-oldal import\xE1l\xE1s nem \xE9rhet\u0151 el ebben a LearnHarness verzi\xF3ban (a host nem biztos\xEDtja a documents.pdfInfo / renderPdfPage API-t).";
+          return () => {
+            workCtrl.abort();
+            scope.abort();
+            root.remove();
+          };
+        }
+        let pdfPageCount = 0;
+        let pdfTitle = file.name.replace(/\.pdf$/i, "").trim() || "PDF \xE1bra";
+        let busy = false;
+        void pdfApi.pdfInfo(file, { signal: workCtrl.signal }).then((info) => {
+          if (signal.aborted || workCtrl.signal.aborted) return;
+          pdfPageCount = info.pageCount;
+          if (info.title?.trim()) {
+            pdfTitle = info.title.trim().slice(0, 160);
+          }
+          infoEl.textContent = `${pdfTitle} \u2022 ${pdfPageCount} oldal (max. ${MAX_PDF_IMPORT_PAGES} oldal/k\xF6teg)`;
+          rangeInput.value = pdfPageCount === 1 ? "1" : `1-${Math.min(pdfPageCount, 5)}`;
+          formWrap.hidden = false;
+          btnImport.disabled = false;
+        }).catch((cause) => {
+          if (signal.aborted || workCtrl.signal.aborted) return;
+          infoEl.textContent = "";
+          errorEl.textContent = cause instanceof Error ? cause.message : String(cause);
+        });
+        btnImport.addEventListener(
+          "click",
+          async () => {
+            if (busy || pdfPageCount < 1 || signal.aborted) return;
+            errorEl.textContent = "";
+            try {
+              const pages = parsePdfPageRange(rangeInput.value, pdfPageCount, MAX_PDF_IMPORT_PAGES);
+              const scale = Number(scaleSelect.value) || 1.5;
+              busy = true;
+              btnImport.disabled = true;
+              if (pages.length === 1 && onSinglePageRendered) {
+                const targetPage = pages[0];
+                progressEl.textContent = `${targetPage}. oldal raszteriz\xE1l\xE1sa\u2026`;
+                const rendered = await pdfApi.renderPdfPage(file, {
+                  page: targetPage,
+                  scale,
+                  signal: workCtrl.signal
+                });
+                if (signal.aborted || workCtrl.signal.aborted) return;
+                const blob = pngBase64ToBlob(rendered.dataBase64);
+                onSinglePageRendered(blob, `${pdfTitle} \u2014 ${rendered.page}. oldal`);
+                dialogHandle?.dispose();
+                return;
+              }
+              const chosenCardMode = cardModeSelect.value;
+              const preparedItems = [];
+              const runtimeErrors = [...initialErrors];
+              for (let i = 0; i < pages.length; i++) {
+                if (signal.aborted || workCtrl.signal.aborted) return;
+                const pageNum = pages[i];
+                progressEl.textContent = `PDF oldal renderel\xE9se: ${i + 1} / ${pages.length} (${pageNum}. oldal)\u2026`;
+                try {
+                  const rendered = await pdfApi.renderPdfPage(file, {
+                    page: pageNum,
+                    scale,
+                    signal: workCtrl.signal
+                  });
+                  if (signal.aborted || workCtrl.signal.aborted) return;
+                  const blob = pngBase64ToBlob(rendered.dataBase64);
+                  const prep = await prepareImageForUpload(blob);
+                  URL.revokeObjectURL(prep.previewUrl);
+                  if (signal.aborted || workCtrl.signal.aborted) return;
+                  preparedItems.push({
+                    decodedBytes: estimateBase64Bytes(prep.base64),
+                    item: {
+                      title: `${pdfTitle} \u2014 ${rendered.page}. oldal`.slice(0, 200),
+                      mimeType: prep.mime,
+                      dataBase64: prep.base64
+                    }
+                  });
+                } catch (cause) {
+                  if (workCtrl.signal.aborted || signal.aborted) return;
+                  runtimeErrors.push({
+                    fileName: `${file.name} (${pageNum}. oldal)`,
+                    reason: cause instanceof Error ? cause.message : String(cause)
+                  });
+                  renderErrorList(errListBox, runtimeErrors);
+                }
+              }
+              if (preparedItems.length === 0) {
+                throw new Error("Egyetlen PDF oldal sem volt renderelhet\u0151.");
+              }
+              const chunks = partitionBatchItems(preparedItems, 10, 12 * 1024 * 1024);
+              let resolvedDeckId = deckSel.select.value !== "__create_new__" ? deckSel.select.value : void 0;
+              const deckName = deckSel.select.value === "__create_new__" ? deckSel.newDeckInput?.value.trim() || "\xC1ltal\xE1nos" : void 0;
+              let totalCreated = 0;
+              for (let c = 0; c < chunks.length; c++) {
+                if (signal.aborted || workCtrl.signal.aborted) return;
+                const chunk = chunks[c];
+                progressEl.textContent = `Ment\xE9s (${c + 1} / ${chunks.length}. csomag)\u2026`;
+                const res = await ctx.call("cards.importBatch", {
+                  ...resolvedDeckId ? { deckId: resolvedDeckId } : { deckName },
+                  cardMode: chosenCardMode,
+                  items: chunk.map((entry) => entry.item)
+                });
+                resolvedDeckId = res.deckId;
+                totalCreated += res.createdCount;
+              }
+              if (signal.aborted || workCtrl.signal.aborted) return;
+              const freshState = await ctx.call("get-state");
+              if (signal.aborted) return;
+              onImported(
+                freshState,
+                `PDF import k\xE9sz: ${totalCreated} oldal mentve (\u201E${pdfTitle}\u201D).`
+              );
+              dialogHandle?.dispose();
+            } catch (cause) {
+              if (!signal.aborted && !workCtrl.signal.aborted) {
+                errorEl.textContent = cause instanceof Error ? cause.message : String(cause);
+                progressEl.textContent = "";
+              }
+            } finally {
+              busy = false;
+              if (!signal.aborted) btnImport.disabled = false;
+            }
+          },
+          { signal }
+        );
+        return () => {
+          workCtrl.abort();
+          scope.abort();
+          root.remove();
+        };
+      }
+    },
+    { signal: parentSignal }
+  );
+  return dialogHandle;
+}
 function openEditorSurface(options) {
   const {
     ctx,
@@ -757,6 +1385,7 @@ function openEditorSurface(options) {
     defaultDeckId,
     existingNote,
     initialProposal,
+    initialFile,
     aiSettings,
     onSaved
   } = options;
@@ -772,6 +1401,9 @@ function openEditorSurface(options) {
         const root = el("div", "io-root io-surface io-editor-surface");
         root.tabIndex = -1;
         root.setAttribute("data-plugin-initial-focus", "");
+        let cardMode = resolveCardMode(existingNote?.cardMode);
+        let recognitionFields = existingNote?.recognitionFields && existingNote.recognitionFields.length > 0 ? existingNote.recognitionFields.map((f) => ({ label: f.label, value: f.value })) : DEFAULT_RECOGNITION_LABELS.map((label) => ({ label, value: "" }));
+        let cardNoteText = existingNote?.note ?? "";
         let tool = existingNote || activeProposal ? "select" : "rect";
         let masks = existingNote ? cloneMasks(existingNote.masks) : activeProposal ? cloneMasks(activeProposal.masks) : [];
         let selectedIds = /* @__PURE__ */ new Set();
@@ -852,13 +1484,22 @@ function openEditorSurface(options) {
         const body = el("div", "io-editor-body");
         const stageCol = el("div", "io-editor-stage-col");
         const dropHint = el("div", "io-drop-zone");
-        const dropTitle = el("p", "io-drop-title", "Illessz be k\xE9pet (Ctrl+V), h\xFAzd ide, vagy v\xE1lassz f\xE1jlt");
-        const dropSub = el("p", "io-muted", "PNG, JPEG, WebP, GIF \u2022 max. 10 MiB \u2022 automatikus \u2264 2400 px optimaliz\xE1l\xE1s");
+        const dropTitle = el(
+          "p",
+          "io-drop-title",
+          "Illessz be k\xE9pet (Ctrl+V), h\xFAzz ide 1\u201330 k\xE9pet vagy PDF-et, vagy v\xE1lassz f\xE1jlt"
+        );
+        const dropSub = el(
+          "p",
+          "io-muted",
+          "PNG, JPEG, WebP, GIF (max. 10 MiB/k\xE9p) vagy PDF (oldalv\xE1laszt\xF3, max. 20 oldal)"
+        );
         const fileInput = el("input");
         fileInput.type = "file";
-        fileInput.accept = "image/png,image/jpeg,image/webp,image/gif";
+        fileInput.accept = "image/png,image/jpeg,image/webp,image/gif,application/pdf";
+        fileInput.multiple = true;
         fileInput.hidden = true;
-        const btnChooseImg = el("button", "io-btn io-btn-primary", "K\xE9p kiv\xE1laszt\xE1sa\u2026");
+        const btnChooseImg = el("button", "io-btn io-btn-primary", "K\xE9p / PDF kiv\xE1laszt\xE1sa\u2026");
         btnChooseImg.type = "button";
         btnChooseImg.addEventListener("click", () => fileInput.click(), { signal });
         dropHint.append(dropTitle, dropSub, btnChooseImg);
@@ -907,6 +1548,15 @@ function openEditorSurface(options) {
           deckSelect.value = existingNote?.deckId ?? defaultDeckId ?? decks[0]?.id ?? "";
           deckField.append(el("span", "io-label", "Pakli"), deckSelect);
         }
+        const cardModeField = el("div", "io-field");
+        cardModeField.append(el("span", "io-label", "K\xE1rtyat\xEDpus"));
+        const cardModeSwitch = el("div", "io-mode-switch");
+        const btnModeOcc = el("button", "io-btn io-btn-sm", "Kitakar\xE1s (maszkok)");
+        btnModeOcc.type = "button";
+        const btnModeRec = el("button", "io-btn io-btn-sm", "Felismer\xE9s (0 maszk, Q&A)");
+        btnModeRec.type = "button";
+        cardModeSwitch.append(btnModeOcc, btnModeRec);
+        cardModeField.append(cardModeSwitch);
         const modeField = el("label", "io-field");
         const modeSelect = el("select", "io-input");
         const optAll = el("option", void 0, "Mindet takar, egyet k\xE9rdez");
@@ -978,15 +1628,134 @@ function openEditorSurface(options) {
         const maskGroupInfo = el("p", "io-muted");
         maskFields.append(maskLabelField, maskNoteField, maskGroupInfo);
         maskBox.append(maskHeading, maskEmpty, maskFields);
+        const recognitionBox = el("section", "io-inspector-card io-recognition-card");
+        const recHeadingRow = el("div", "io-rec-heading-row");
+        recHeadingRow.append(el("h3", "io-inspector-heading", "Felismer\xE9s szempontok (Q&A)"));
+        const btnAddRecField = el("button", "io-btn io-btn-sm", "+ Szempont");
+        btnAddRecField.type = "button";
+        recHeadingRow.append(btnAddRecField);
+        const recFieldsList = el("div", "io-rec-fields-list");
+        let recFieldsRenderScope = null;
+        const recNoteField = el("label", "io-field");
+        const recNoteInput = el("textarea", "io-input io-textarea");
+        recNoteInput.rows = 3;
+        recNoteInput.maxLength = MAX_NOTE_TEXT_LEN;
+        recNoteInput.placeholder = "\xC1ltal\xE1nos jegyzet / vizsgatipp (opcion\xE1lis, ha legal\xE1bb 1 szempont kit\xF6lt\xF6tt)";
+        recNoteInput.value = cardNoteText;
+        recNoteInput.addEventListener(
+          "input",
+          () => {
+            cardNoteText = recNoteInput.value.slice(0, MAX_NOTE_TEXT_LEN);
+            updateControls();
+          },
+          { signal }
+        );
+        recNoteField.append(el("span", "io-label", "Jegyzet"), recNoteInput);
+        recognitionBox.append(recHeadingRow, recFieldsList, recNoteField);
+        function renderRecognitionFields() {
+          recFieldsRenderScope?.abort();
+          recFieldsRenderScope = lifetime(signal);
+          const rowSignal = recFieldsRenderScope.signal;
+          recFieldsList.replaceChildren();
+          for (let idx = 0; idx < recognitionFields.length; idx++) {
+            const field = recognitionFields[idx];
+            const row = el("div", "io-rec-field-row");
+            const top = el("div", "io-rec-row-top");
+            const labelInput = el("input", "io-input io-rec-label-input");
+            labelInput.type = "text";
+            labelInput.maxLength = MAX_RECOGNITION_LABEL_LEN;
+            labelInput.placeholder = "Szempont neve";
+            labelInput.value = field.label;
+            labelInput.addEventListener(
+              "input",
+              () => {
+                recognitionFields[idx] = { ...recognitionFields[idx], label: labelInput.value };
+              },
+              { signal: rowSignal }
+            );
+            const removeBtn = el("button", "io-icon-btn", "\xD7");
+            removeBtn.type = "button";
+            removeBtn.title = "Szempont elt\xE1vol\xEDt\xE1sa";
+            removeBtn.setAttribute("aria-label", "Szempont elt\xE1vol\xEDt\xE1sa");
+            removeBtn.addEventListener(
+              "click",
+              () => {
+                recognitionFields.splice(idx, 1);
+                renderRecognitionFields();
+                updateControls();
+              },
+              { signal: rowSignal }
+            );
+            top.append(labelInput, removeBtn);
+            const valueInput = el("textarea", "io-input io-rec-value-input");
+            valueInput.rows = 2;
+            valueInput.maxLength = MAX_RECOGNITION_VALUE_LEN;
+            valueInput.placeholder = "V\xE1lasz / jellemz\u0151k (\xFCresen hagyhat\xF3)\u2026";
+            valueInput.value = field.value;
+            valueInput.addEventListener(
+              "input",
+              () => {
+                recognitionFields[idx] = { ...recognitionFields[idx], value: valueInput.value };
+                updateControls();
+              },
+              { signal: rowSignal }
+            );
+            row.append(top, valueInput);
+            recFieldsList.append(row);
+          }
+          btnAddRecField.disabled = recognitionFields.length >= MAX_RECOGNITION_FIELDS;
+        }
+        btnAddRecField.addEventListener(
+          "click",
+          () => {
+            if (recognitionFields.length >= MAX_RECOGNITION_FIELDS) return;
+            recognitionFields.push({ label: "", value: "" });
+            renderRecognitionFields();
+            updateControls();
+          },
+          { signal }
+        );
         const statusBar = el("div", "io-editor-status");
         const maskSummary = el("p", "io-muted");
         const errorBox = el("p", "io-error");
         errorBox.setAttribute("role", "alert");
         statusBar.append(maskSummary, errorBox);
-        sidebar.append(titleField, deckField, modeField, replaceRow, aiBox, maskBox, statusBar);
+        sidebar.append(
+          titleField,
+          deckField,
+          cardModeField,
+          modeField,
+          replaceRow,
+          recognitionBox,
+          aiBox,
+          maskBox,
+          statusBar
+        );
         body.append(stageCol, sidebar);
         root.append(header, body);
         container.append(root);
+        function setCardMode(nextMode) {
+          if (cardMode === nextMode) return;
+          cardMode = nextMode;
+          if (cardMode === "recognition") {
+            cancelActiveAiDetect();
+            draftPolygon = [];
+            draftRect = null;
+            selectedIds.clear();
+            if (recognitionFields.length === 0) {
+              recognitionFields = DEFAULT_RECOGNITION_LABELS.map((label) => ({ label, value: "" }));
+              renderRecognitionFields();
+            }
+            stage.setPanToolActive(true);
+          } else {
+            stage.setPanToolActive(tool === "pan");
+          }
+          showError("");
+          renderAll();
+        }
+        btnModeOcc.addEventListener("click", () => setCardMode("occlusion"), { signal });
+        btnModeRec.addEventListener("click", () => setCardMode("recognition"), { signal });
+        renderRecognitionFields();
         function showError(msg) {
           if (!signal.aborted) errorBox.textContent = msg;
         }
@@ -1102,6 +1871,14 @@ function openEditorSurface(options) {
           maskGroupInfo.textContent = selected.groupId ? `Csoport: ${badges.get(selected.groupId) ?? selected.groupId}` : "Nincs csoportban (\xF6n\xE1ll\xF3 k\xE1rtya)";
         }
         function updateControls() {
+          const isRec = cardMode === "recognition";
+          btnModeOcc.classList.toggle("is-active", !isRec);
+          btnModeRec.classList.toggle("is-active", isRec);
+          toolGroup.hidden = isRec;
+          modeField.hidden = isRec;
+          aiBox.hidden = isRec;
+          maskBox.hidden = isRec;
+          recognitionBox.hidden = !isRec;
           for (const [id, btn] of toolButtons) {
             btn.classList.toggle("is-active", tool === id);
           }
@@ -1110,13 +1887,19 @@ function openEditorSurface(options) {
           btnDelete.disabled = selectedIds.size === 0;
           btnUndo.disabled = undoStack.length === 0;
           btnRedo.disabled = redoStack.length === 0;
-          const cardCount = new Set(masks.map((m) => m.groupId ? `g:${m.groupId}` : `m:${m.id}`)).size;
-          maskSummary.textContent = masks.length === 0 ? "Legal\xE1bb 1 maszk sz\xFCks\xE9ges a ment\xE9shez." : `${masks.length} maszk \u2192 ${cardCount} tanul\xF3k\xE1rtya`;
-          btnSave.disabled = saving || !hasImage || masks.length === 0;
+          if (isRec) {
+            const hasRecContent = recognitionFields.some((f) => f.value.trim().length > 0) || cardNoteText.trim().length > 0;
+            maskSummary.textContent = hasRecContent ? "Felismer\xE9s m\xF3d (0 maszk) \u2192 1 tanul\xF3k\xE1rtya" : "T\xF6lts ki legal\xE1bb 1 szempontmez\u0151t vagy jegyzetet a ment\xE9shez.";
+            btnSave.disabled = saving || !hasImage || !hasRecContent;
+          } else {
+            const cardCount = new Set(masks.map((m) => m.groupId ? `g:${m.groupId}` : `m:${m.id}`)).size;
+            maskSummary.textContent = masks.length === 0 ? "Legal\xE1bb 1 maszk sz\xFCks\xE9ges a ment\xE9shez." : `${masks.length} maszk \u2192 ${cardCount} tanul\xF3k\xE1rtya`;
+            btnSave.disabled = saving || !hasImage || masks.length === 0;
+          }
           btnAiCancel.hidden = !aiBusy;
           aiDetectBtnHandle.update({
             label: aiBusy ? "AI elemz\xE9s\u2026" : "AI automatikus kitakar\xE1s",
-            disabled: aiBusy || saving || !hasImage
+            disabled: aiBusy || saving || !hasImage || isRec
           });
         }
         function cancelActiveAiDetect(statusMsg) {
@@ -1280,6 +2063,12 @@ function openEditorSurface(options) {
           }
         }
         function renderAll() {
+          if (cardMode === "recognition") {
+            stage.renderMasks([], () => ({}));
+            stage.overlayLayer.replaceChildren();
+            updateControls();
+            return;
+          }
           const badges = groupBadgeMap(masks);
           stage.renderMasks(masks, (m) => ({
             selected: selectedIds.has(m.id),
@@ -1340,19 +2129,82 @@ function openEditorSurface(options) {
             }
             renderAll();
             const autoEnabled = aiSettings?.autoDetectOnPaste !== false;
-            if (autoEnabled && !existingNote && !activeProposal && masks.length === 0) {
+            if (autoEnabled && cardMode === "occlusion" && !existingNote && !activeProposal && masks.length === 0) {
               void runAiDetect({ auto: true });
             }
           } catch (cause) {
             showError(cause instanceof Error ? cause.message : String(cause));
           }
         }
+        function handleIncomingFiles(rawFiles) {
+          const classified = classifyDroppedFiles(rawFiles);
+          if (classified.images.length === 0 && classified.pdfs.length === 0) {
+            if (classified.errors.length > 0) {
+              showError(classified.errors.map((e) => `${e.fileName}: ${e.reason}`).join("\n"));
+            }
+            return;
+          }
+          if (classified.pdfs.length > 0 && classified.images.length === 0) {
+            const pdfFile = classified.pdfs[0];
+            const extraErrors = [...classified.errors];
+            if (classified.pdfs.length > 1) {
+              extraErrors.push({
+                fileName: "(PDF)",
+                reason: `Egyszerre 1 PDF nyithat\xF3 meg \u2014 ${classified.pdfs.length - 1} tov\xE1bbi PDF kihagyva.`
+              });
+            }
+            openPdfImportDialog({
+              ctx,
+              parentSignal: signal,
+              decks,
+              defaultDeckId: deckSelect.value !== "__create_new__" ? deckSelect.value : defaultDeckId,
+              file: pdfFile,
+              initialErrors: extraErrors,
+              onSinglePageRendered: (blob, suggestedTitle) => {
+                void loadFile(blob, suggestedTitle);
+              },
+              onImported: (freshState) => {
+                onSaved(freshState, "");
+                handle?.dispose();
+              }
+            });
+            return;
+          }
+          if (classified.images.length === 1 && classified.pdfs.length === 0) {
+            const single = classified.images[0];
+            void loadFile(single, single.name).then(() => {
+              if (classified.errors.length > 0 && !signal.aborted) {
+                showError(classified.errors.map((e) => `${e.fileName}: ${e.reason}`).join("\n"));
+              }
+            });
+            return;
+          }
+          const allErrors = [...classified.errors];
+          for (const skippedPdf of classified.pdfs) {
+            allErrors.push({
+              fileName: skippedPdf.name,
+              reason: "Vegyes k\xE9p+PDF dropn\xE1l a PDF-et k\xFCl\xF6n h\xFAzd be az oldalv\xE1laszt\xF3hoz."
+            });
+          }
+          openBatchImageImportDialog({
+            ctx,
+            parentSignal: signal,
+            decks,
+            defaultDeckId: deckSelect.value !== "__create_new__" ? deckSelect.value : defaultDeckId,
+            files: classified.images,
+            validationErrors: allErrors,
+            onImported: (freshState) => {
+              onSaved(freshState, "");
+              handle?.dispose();
+            }
+          });
+        }
         fileInput.addEventListener(
           "change",
           () => {
-            const file = fileInput.files?.[0];
+            const files = fileInput.files ? Array.from(fileInput.files) : [];
             fileInput.value = "";
-            if (file) void loadFile(file, file.name);
+            if (files.length > 0) handleIncomingFiles(files);
           },
           { signal }
         );
@@ -1376,8 +2228,7 @@ function openEditorSurface(options) {
           (event) => {
             event.preventDefault();
             root.classList.remove("is-dragover");
-            const file = extractImageFileFromDrop(event);
-            if (file) void loadFile(file, file.name);
+            handleIncomingFiles(event.dataTransfer?.files);
           },
           { signal }
         );
@@ -1397,7 +2248,7 @@ function openEditorSurface(options) {
         stage.svg.addEventListener(
           "pointerdown",
           (event) => {
-            if (!hasImage || event.button !== 0 || tool === "pan") return;
+            if (!hasImage || event.button !== 0 || tool === "pan" || cardMode === "recognition") return;
             const target = event.target;
             const pt = stage.clientToNormalized(event.clientX, event.clientY);
             if (tool === "rect") {
@@ -1629,7 +2480,7 @@ function openEditorSurface(options) {
             }
             return;
           }
-          if (isEditableTarget(event.target)) return;
+          if (isEditableTarget(event.target) || cardMode === "recognition") return;
           const mod = event.ctrlKey || event.metaKey;
           if (mod && event.key.toLowerCase() === "z") {
             event.preventDefault();
@@ -1683,7 +2534,8 @@ function openEditorSurface(options) {
               let deckId = deckSelect.value;
               if (!deckId) throw new Error("V\xE1lassz egy paklit.");
               const meta = validateNoteMetadata(titleInput.value, imageWidth, imageHeight);
-              const validMasks = validateMasks(masks);
+              const validMasks = cardMode === "recognition" ? [] : validateMasks(masks, "occlusion");
+              const validRec = cardMode === "recognition" ? validateRecognitionContent(recognitionFields, cardNoteText) : null;
               saving = true;
               updateControls();
               if (deckId === "__create_new__") {
@@ -1700,7 +2552,12 @@ function openEditorSurface(options) {
                 deckId,
                 title: meta.title,
                 mode: modeSelect.value,
+                cardMode,
                 masks: validMasks,
+                ...validRec ? {
+                  recognitionFields: validRec.recognitionFields,
+                  ...validRec.note !== void 0 ? { note: validRec.note } : {}
+                } : {},
                 ...uploadedImage ? {
                   image: {
                     base64: uploadedImage.base64,
@@ -1735,9 +2592,15 @@ function openEditorSurface(options) {
           }).catch((cause) => {
             showError(cause instanceof Error ? cause.message : String(cause));
           });
+        } else if (initialFile) {
+          void loadFile(initialFile, initialFile.name);
+        }
+        if (cardMode === "recognition") {
+          stage.setPanToolActive(true);
         }
         renderAll();
         return () => {
+          recFieldsRenderScope?.abort();
           cancelActiveAiDetect();
           aiDetectBtnHandle.dispose();
           scope.abort();
@@ -1874,7 +2737,62 @@ function openReviewSurface(options) {
         }
         function renderNoteCallout() {
           noteCallout.replaceChildren();
-          if (!revealed || !currentNote || !currentCard) {
+          if (!currentNote || !currentCard) {
+            noteCallout.hidden = true;
+            return;
+          }
+          if (currentNote.cardMode === "recognition") {
+            const filledFields = (currentNote.recognitionFields ?? []).filter(
+              (f) => f.value.trim().length > 0
+            );
+            if (!revealed) {
+              const promptWrap = el2("div", "io-rec-prompt-box");
+              promptWrap.append(
+                el2(
+                  "p",
+                  "io-rec-prompt-text",
+                  "Azonos\xEDtsd a k\xE9pen l\xE1that\xF3 strukt\xFAr\xE1kat \xE9s f\u0151bb jellemz\u0151ket!"
+                )
+              );
+              const cueLabels = filledFields.map((f) => f.label.trim()).filter((lbl) => lbl.length > 0);
+              if (cueLabels.length > 0) {
+                const cueRow = el2("div", "io-rec-cue-row");
+                for (const lbl of cueLabels) {
+                  cueRow.append(el2("span", "io-rec-cue", lbl));
+                }
+                promptWrap.append(cueRow);
+              }
+              noteCallout.append(promptWrap);
+              noteCallout.hidden = false;
+              return;
+            }
+            const list = el2("div", "io-rec-answer-list");
+            for (const field of filledFields) {
+              const row = el2("div", "io-rec-answer-row");
+              if (field.label.trim()) {
+                row.append(el2("strong", "io-callout-label", field.label.trim()));
+              }
+              row.append(el2("p", "io-callout-note", field.value.trim()));
+              list.append(row);
+            }
+            const noteText = currentNote.note?.trim();
+            if (noteText) {
+              const noteRow = el2("div", "io-rec-answer-row");
+              noteRow.append(
+                el2("strong", "io-callout-label", "Jegyzet"),
+                el2("p", "io-callout-note", noteText)
+              );
+              list.append(noteRow);
+            }
+            if (list.childElementCount === 0) {
+              noteCallout.hidden = true;
+              return;
+            }
+            noteCallout.append(list);
+            noteCallout.hidden = false;
+            return;
+          }
+          if (!revealed) {
             noteCallout.hidden = true;
             return;
           }
@@ -1893,6 +2811,13 @@ function openReviewSurface(options) {
         }
         function renderStageMasks() {
           if (!currentNote || !currentCard) return;
+          if (currentNote.cardMode === "recognition") {
+            btnToggleMasks.hidden = true;
+            stage.renderMasks([], () => ({}));
+            renderNoteCallout();
+            return;
+          }
+          btnToggleMasks.hidden = false;
           stage.renderMasks(currentNote.masks, (m) => ({
             visualState: getMaskVisibility(
               m,
@@ -2074,7 +2999,7 @@ function openReviewSurface(options) {
         btnToggleMasks.addEventListener(
           "click",
           () => {
-            if (!currentCard) return;
+            if (!currentCard || currentNote?.cardMode === "recognition") return;
             toggleAllHidden = !toggleAllHidden;
             renderStageMasks();
           },
@@ -2095,7 +3020,7 @@ function openReviewSurface(options) {
               }
               return;
             }
-            if (event.key.toLowerCase() === "t" && currentCard) {
+            if (event.key.toLowerCase() === "t" && currentCard && currentNote?.cardMode !== "recognition") {
               event.preventDefault();
               toggleAllHidden = !toggleAllHidden;
               renderStageMasks();
@@ -2899,7 +3824,7 @@ function activate(ctx) {
         item.release();
       }
     }
-    const openNewNote = () => {
+    const openNewNote = (initialFile) => {
       const state = snapshot;
       if (!state) return;
       if (state.decks.length === 0) {
@@ -2913,6 +3838,7 @@ function activate(ctx) {
               imageCache,
               decks: snapshot.decks,
               defaultDeckId: newDeckId,
+              initialFile: initialFile ?? null,
               aiSettings: snapshot.aiSettings,
               onSaved: (nextState) => publish(nextState)
             });
@@ -2927,10 +3853,112 @@ function activate(ctx) {
         imageCache,
         decks: state.decks,
         defaultDeckId: selectedDeckId ?? state.decks[0]?.id,
+        initialFile: initialFile ?? null,
         aiSettings: state.aiSettings,
         onSaved: (nextState) => publish(nextState)
       });
     };
+    const studioFileInput = el4("input");
+    studioFileInput.type = "file";
+    studioFileInput.accept = "image/png,image/jpeg,image/webp,image/gif,application/pdf";
+    studioFileInput.multiple = true;
+    studioFileInput.hidden = true;
+    root.append(studioFileInput);
+    const handleStudioFiles = (rawFiles) => {
+      const state = snapshot;
+      if (!state) return;
+      errorEl.textContent = "";
+      statusEl.textContent = "";
+      const classified = classifyDroppedFiles(rawFiles);
+      if (classified.images.length === 0 && classified.pdfs.length === 0) {
+        if (classified.errors.length > 0) {
+          errorEl.textContent = classified.errors.map((e) => `${e.fileName}: ${e.reason}`).join("\n");
+        }
+        return;
+      }
+      if (classified.pdfs.length > 0 && classified.images.length === 0) {
+        const pdfFile = classified.pdfs[0];
+        const extraErrors = [...classified.errors];
+        if (classified.pdfs.length > 1) {
+          extraErrors.push({
+            fileName: "(PDF)",
+            reason: `Egyszerre 1 PDF import\xE1lhat\xF3 \u2014 ${classified.pdfs.length - 1} tov\xE1bbi PDF kihagyva.`
+          });
+        }
+        openPdfImportDialog({
+          ctx,
+          parentSignal: signal,
+          decks: state.decks,
+          defaultDeckId: selectedDeckId ?? state.decks[0]?.id,
+          file: pdfFile,
+          initialErrors: extraErrors,
+          onImported: (nextState, summary) => {
+            publish(nextState);
+            if (!signal.aborted) statusEl.textContent = summary;
+          }
+        });
+        return;
+      }
+      if (classified.images.length === 1 && classified.pdfs.length === 0) {
+        if (classified.errors.length > 0) {
+          errorEl.textContent = classified.errors.map((e) => `${e.fileName}: ${e.reason}`).join("\n");
+        }
+        openNewNote(classified.images[0]);
+        return;
+      }
+      const allErrors = [...classified.errors];
+      for (const skippedPdf of classified.pdfs) {
+        allErrors.push({
+          fileName: skippedPdf.name,
+          reason: "Vegyes k\xE9p+PDF dropn\xE1l a PDF-et k\xFCl\xF6n h\xFAzd be az oldalv\xE1laszt\xF3hoz."
+        });
+      }
+      openBatchImageImportDialog({
+        ctx,
+        parentSignal: signal,
+        decks: state.decks,
+        defaultDeckId: selectedDeckId ?? state.decks[0]?.id,
+        files: classified.images,
+        validationErrors: allErrors,
+        onImported: (nextState, summary) => {
+          publish(nextState);
+          if (!signal.aborted) statusEl.textContent = summary;
+        }
+      });
+    };
+    studioFileInput.addEventListener(
+      "change",
+      () => {
+        const files = studioFileInput.files ? Array.from(studioFileInput.files) : [];
+        studioFileInput.value = "";
+        if (files.length > 0) handleStudioFiles(files);
+      },
+      { signal }
+    );
+    root.addEventListener(
+      "dragover",
+      (event) => {
+        event.preventDefault();
+        root.classList.add("is-dragover");
+      },
+      { signal }
+    );
+    root.addEventListener(
+      "dragleave",
+      () => {
+        root.classList.remove("is-dragover");
+      },
+      { signal }
+    );
+    root.addEventListener(
+      "drop",
+      (event) => {
+        event.preventDefault();
+        root.classList.remove("is-dragover");
+        handleStudioFiles(event.dataTransfer?.files);
+      },
+      { signal }
+    );
     const openEditNote = (note) => {
       if (!snapshot) return;
       activeSurface?.dispose();
@@ -3035,8 +4063,12 @@ function activate(ctx) {
         if (!signal.aborted) errorEl.textContent = errorMessage2(cause);
       }
     };
-    const btnNewNote = mountHostButton(primaryActions, "\xDAj k\xE1rtya", openNewNote, signal, {
+    const btnNewNote = mountHostButton(primaryActions, "\xDAj k\xE1rtya", () => openNewNote(), signal, {
       variant: "default",
+      icon: ICON_PLUS
+    });
+    mountHostButton(primaryActions, "PDF / K\xF6tegelt import", () => studioFileInput.click(), signal, {
+      variant: "outline",
       icon: ICON_PLUS
     });
     const btnReview = mountHostButton(primaryActions, "Ism\xE9tl\xE9s", () => startReview("fsrs"), signal, {
@@ -3241,7 +4273,7 @@ function activate(ctx) {
         const body = el4("div", "io-note-body");
         const titleEl = el4("h3", "io-note-title", note.title);
         const cardCount = cardsByNote.get(note.id) ?? 0;
-        const modeText = note.mode === "hide-all-guess-one" ? "Mindet takar" : "Egyet takar";
+        const modeText = note.cardMode === "recognition" ? "Felismer\xE9s (0 maszk)" : note.mode === "hide-all-guess-one" ? "Mindet takar" : "Egyet takar";
         const deckLabel = deckNameById.get(note.deckId) ?? "";
         const meta = el4("p", "io-muted", `${deckLabel ? deckLabel + " \xB7 " : ""}${cardCount} k\xE1rtya \xB7 ${modeText}`);
         const actions = el4("div", "io-note-actions");

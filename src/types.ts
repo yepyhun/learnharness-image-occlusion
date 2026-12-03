@@ -24,8 +24,21 @@ export interface FsrsSettings {
 }
 
 export type OcclusionMode = "hide-all-guess-one" | "hide-one-guess-one";
+export type CardMode = "occlusion" | "recognition";
 export type ImageExt = "png" | "jpg" | "webp" | "gif";
 export type ImageMime = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+
+export interface RecognitionField {
+  label: string;
+  value: string;
+}
+
+export const DEFAULT_RECOGNITION_LABELS: readonly string[] = Object.freeze([
+  "Módszer / kontextus",
+  "Látható elemek",
+  "Működés / összefüggés",
+  "Kulcspont / megjegyzés",
+]);
 
 export interface Point {
   x: number;
@@ -73,7 +86,11 @@ export interface OcclusionNote {
   imageWidth: number;
   imageHeight: number;
   mode: OcclusionMode;
+  cardMode?: CardMode;
   masks: OcclusionMask[];
+  recognitionFields?: RecognitionField[];
+  note?: string;
+  externalKey?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -210,9 +227,65 @@ export interface SaveNoteInput {
   deckId: string;
   title: string;
   mode: OcclusionMode;
+  cardMode?: CardMode;
   masks: OcclusionMask[];
+  recognitionFields?: RecognitionField[];
+  note?: string;
+  externalKey?: string;
   image?: SaveNoteImageInput;
   proposalId?: string;
+}
+
+export interface ImportBatchItemInput {
+  externalKey?: string;
+  title?: string;
+  mimeType: string;
+  dataBase64: string;
+  note?: string;
+  recognitionFields?: RecognitionField[];
+  masks?: OcclusionMask[];
+  mode?: OcclusionMode;
+}
+
+export interface ImportBatchInput {
+  deckId?: string;
+  deckName?: string;
+  cardMode?: CardMode;
+  items: ImportBatchItemInput[];
+}
+
+export interface ImportBatchResult {
+  deckId: string;
+  createdCount: number;
+  skippedCount: number;
+  cardIds: string[];
+}
+
+export interface HostPdfInfoResult {
+  pageCount: number;
+  title?: string;
+  maxRenderPixels: number;
+  maxBytes: number;
+}
+
+export interface HostPdfRenderPageResult {
+  page: number;
+  pageCount: number;
+  width: number;
+  height: number;
+  mimeType: "image/png";
+  dataBase64: string;
+}
+
+export interface HostPdfDocumentsApi {
+  pdfInfo?: (
+    file: File | Blob,
+    options?: { signal?: AbortSignal },
+  ) => Promise<HostPdfInfoResult>;
+  renderPdfPage?: (
+    file: File | Blob,
+    options: { page: number; scale?: number; signal?: AbortSignal },
+  ) => Promise<HostPdfRenderPageResult>;
 }
 
 export interface VisionModelOption {

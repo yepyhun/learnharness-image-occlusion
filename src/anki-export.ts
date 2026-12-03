@@ -252,6 +252,41 @@ function renderCardHtml(note: OcclusionNote, card: OcclusionCard, revealed: bool
   const titleHtml = note.title
     ? `<div style="font-weight:600;margin-bottom:8px">${renderAnkiText(note.title)}</div>`
     : "";
+
+  if (note.cardMode === "recognition") {
+    const cleanImgHtml = `<div style="position:relative;display:inline-block;max-width:100%"><img src="${mediaFile}" style="display:block;max-width:100%;height:auto"></div>`;
+    const filledFields = (note.recognitionFields ?? []).filter((f) => f.value.trim().length > 0);
+    if (!revealed) {
+      const cues = filledFields
+        .map((f) => f.label.trim())
+        .filter((label) => label.length > 0)
+        .map((label) => renderAnkiText(label));
+      const promptHtml = cues.length > 0
+        ? `<div style="margin-top:8px;opacity:0.85">Azonosítsd: ${cues.join(" · ")}</div>`
+        : `<div style="margin-top:8px;opacity:0.85">Azonosítsd a képen látható struktúrákat és főbb jellemzőket.</div>`;
+      return `${titleHtml}${cleanImgHtml}${promptHtml}`;
+    }
+
+    const answerRows: string[] = [];
+    for (const field of filledFields) {
+      const label = field.label.trim();
+      const val = field.value.trim();
+      if (label) {
+        answerRows.push(
+          `<div style="margin-top:6px"><strong>${renderAnkiText(label)}:</strong> ${renderAnkiText(val)}</div>`,
+        );
+      } else {
+        answerRows.push(`<div style="margin-top:6px">${renderAnkiText(val)}</div>`);
+      }
+    }
+    const noteText = note.note?.trim();
+    if (noteText) {
+      answerRows.push(`<div style="margin-top:8px">${renderAnkiText(noteText)}</div>`);
+    }
+    const extraHtml = answerRows.length > 0 ? `<div style="margin-top:8px">${answerRows.join("")}</div>` : "";
+    return `${titleHtml}${cleanImgHtml}${extraHtml}`;
+  }
+
   const shapes = renderSvgShapes(note, card.targetKey, revealed);
   const stageHtml = `<div style="position:relative;display:inline-block;max-width:100%"><img src="${mediaFile}" style="display:block;max-width:100%;height:auto"><svg viewBox="0 0 ${fmtNum(note.imageWidth)} ${fmtNum(note.imageHeight)}" preserveAspectRatio="none" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none">${shapes}</svg></div>`;
 
@@ -377,8 +412,10 @@ export function buildAnkiExportZip(
     const front = renderCardHtml(note, card, false);
     const back = renderCardHtml(note, card, true);
     const deckCol = sanitizeDeckName(deck.name);
-    const modeTag = note.mode === "hide-all-guess-one" ? "io-hide-all" : "io-hide-one";
-    const tags = `image-occlusion ${modeTag}`;
+    const tags =
+      note.cardMode === "recognition"
+        ? "image-occlusion recognition"
+        : `image-occlusion ${note.mode === "hide-all-guess-one" ? "io-hide-all" : "io-hide-one"}`;
 
     rows.push(
       [

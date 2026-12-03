@@ -169,7 +169,67 @@ export function openReviewSurface(options: OpenReviewOptions): PluginWidgetHandl
 
         function renderNoteCallout(): void {
           noteCallout.replaceChildren();
-          if (!revealed || !currentNote || !currentCard) {
+          if (!currentNote || !currentCard) {
+            noteCallout.hidden = true;
+            return;
+          }
+
+          if (currentNote.cardMode === "recognition") {
+            const filledFields = (currentNote.recognitionFields ?? []).filter(
+              (f) => f.value.trim().length > 0,
+            );
+            if (!revealed) {
+              const promptWrap = el("div", "io-rec-prompt-box");
+              promptWrap.append(
+                el(
+                  "p",
+                  "io-rec-prompt-text",
+                  "Azonosítsd a képen látható struktúrákat és főbb jellemzőket!",
+                ),
+              );
+              const cueLabels = filledFields
+                .map((f) => f.label.trim())
+                .filter((lbl) => lbl.length > 0);
+              if (cueLabels.length > 0) {
+                const cueRow = el("div", "io-rec-cue-row");
+                for (const lbl of cueLabels) {
+                  cueRow.append(el("span", "io-rec-cue", lbl));
+                }
+                promptWrap.append(cueRow);
+              }
+              noteCallout.append(promptWrap);
+              noteCallout.hidden = false;
+              return;
+            }
+
+            const list = el("div", "io-rec-answer-list");
+            for (const field of filledFields) {
+              const row = el("div", "io-rec-answer-row");
+              if (field.label.trim()) {
+                row.append(el("strong", "io-callout-label", field.label.trim()));
+              }
+              row.append(el("p", "io-callout-note", field.value.trim()));
+              list.append(row);
+            }
+            const noteText = currentNote.note?.trim();
+            if (noteText) {
+              const noteRow = el("div", "io-rec-answer-row");
+              noteRow.append(
+                el("strong", "io-callout-label", "Jegyzet"),
+                el("p", "io-callout-note", noteText),
+              );
+              list.append(noteRow);
+            }
+            if (list.childElementCount === 0) {
+              noteCallout.hidden = true;
+              return;
+            }
+            noteCallout.append(list);
+            noteCallout.hidden = false;
+            return;
+          }
+
+          if (!revealed) {
             noteCallout.hidden = true;
             return;
           }
@@ -189,6 +249,13 @@ export function openReviewSurface(options: OpenReviewOptions): PluginWidgetHandl
 
         function renderStageMasks(): void {
           if (!currentNote || !currentCard) return;
+          if (currentNote.cardMode === "recognition") {
+            btnToggleMasks.hidden = true;
+            stage.renderMasks([], () => ({}));
+            renderNoteCallout();
+            return;
+          }
+          btnToggleMasks.hidden = false;
           stage.renderMasks(currentNote.masks, (m) => ({
             visualState: getMaskVisibility(
               m,
@@ -386,7 +453,7 @@ export function openReviewSurface(options: OpenReviewOptions): PluginWidgetHandl
         btnToggleMasks.addEventListener(
           "click",
           () => {
-            if (!currentCard) return;
+            if (!currentCard || currentNote?.cardMode === "recognition") return;
             toggleAllHidden = !toggleAllHidden;
             renderStageMasks();
           },
@@ -411,7 +478,7 @@ export function openReviewSurface(options: OpenReviewOptions): PluginWidgetHandl
               return;
             }
 
-            if (event.key.toLowerCase() === "t" && currentCard) {
+            if (event.key.toLowerCase() === "t" && currentCard && currentNote?.cardMode !== "recognition") {
               event.preventDefault();
               toggleAllHidden = !toggleAllHidden;
               renderStageMasks();
