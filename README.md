@@ -45,4 +45,4 @@ To also run host manifest validation and local-install smoke tests in `tests/man
 
 ## License
 
-MIT (`LICENSE`). The built-in FSRS-6 scheduler is derived from `ts-fsrs@5.2.3` (MIT) — see `FSRS-LICENSE.txt`.
+MPL-2.0 (`LICENSE`). The built-in FSRS-6 scheduler is derived from `ts-fsrs@5.2.3` (MIT) — see `FSRS-LICENSE.txt`.
