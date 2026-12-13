@@ -16,6 +16,7 @@ import {
 } from "./icons.ts";
 import { base64ToBytes, classifyDroppedFiles, ImageUrlCache, type AcquiredImageUrl } from "./image-client.ts";
 import { openReviewSurface } from "./review.ts";
+import { computeDueTimerDelayMs } from "./scheduler.ts";
 import { createProposalToolRenderer, type StudioIntent } from "./tool-card.ts";
 import type {
   ExportAnkiResult,
@@ -96,6 +97,22 @@ export function activate(ctx: PluginFrontendContext): () => void {
   let snapshot: StateSnapshot | null = null;
   let refreshing: Promise<void> | null = null;
   let refreshAgain = false;
+  let dueRefreshTimer: number | null = null;
+  let lastScheduledDueAt: number | null = null;
+  let staleDueRetries = 0;
+
+  const clearDueRefreshTimer = () => {
+    if (dueRefreshTimer !== null) {
+      window.clearTimeout(dueRefreshTimer);
+      dueRefreshTimer = null;
+    }
+  };
+
+  const resetDueRefreshState = () => {
+    clearDueRefreshTimer();
+    lastScheduledDueAt = null;
+    staleDueRetries = 0;
+  };
 
   const observers = new Set<(state: StateSnapshot | null, err?: string) => void>();
   const registrations: Array<() => void> = [];
@@ -117,7 +134,27 @@ export function activate(ctx: PluginFrontendContext): () => void {
   const publish = (next: StateSnapshot | null) => {
     if (!next || ctx.signal.aborted) return;
     if (snapshot && next.revision < snapshot.revision) return;
+    const prevTotalDue = snapshot?.stats.totalDue ?? 0;
     snapshot = next;
+    if (observers.size > 0) {
+      const nextDueAt = next.stats.nextDueAt ?? null;
+      if (nextDueAt !== lastScheduledDueAt || next.stats.totalDue > prevTotalDue) {
+        staleDueRetries = 0;
+        lastScheduledDueAt = nextDueAt;
+      }
+      clearDueRefreshTimer();
+      const delay = computeDueTimerDelayMs(nextDueAt, Date.now(), { staleRetries: staleDueRetries });
+      if (delay !== null) {
+        dueRefreshTimer = window.setTimeout(() => {
+          dueRefreshTimer = null;
+          if (!observers.size || ctx.signal.aborted) return;
+          if (lastScheduledDueAt !== null && Date.now() >= lastScheduledDueAt) {
+            staleDueRetries += 1;
+          }
+          void refresh();
+        }, delay);
+      }
+    }
     for (const fn of observers) fn(next);
   };
 
@@ -150,7 +187,14 @@ export function activate(ctx: PluginFrontendContext): () => void {
 
   const observe = (fn: (state: StateSnapshot | null, err?: string) => void, signal: AbortSignal) => {
     observers.add(fn);
-    signal.addEventListener("abort", () => observers.delete(fn), { once: true });
+    signal.addEventListener(
+      "abort",
+      () => {
+        observers.delete(fn);
+        if (observers.size === 0) resetDueRefreshState();
+      },
+      { once: true },
+    );
     if (snapshot) fn(snapshot);
     void refresh();
   };
@@ -392,13 +436,34 @@ export function activate(ctx: PluginFrontendContext): () => void {
     let activeSurface: PluginWidgetHandle<unknown> | null = null;
     let deckRenderScope: AbortController | null = null;
     let galleryRenderScope: AbortController | null = null;
-    const pinnedThumbnails: AcquiredImageUrl[] = [];
+    interface GalleryThumbSlot {
+      imageId: string;
+      img: HTMLImageElement;
+      thumbWrap: HTMLElement;
+      acquired: AcquiredImageUrl | null;
+      loadGen: number;
+      loading: boolean;
+    }
+
+    let thumbObserver: IntersectionObserver | null = null;
+    const thumbSlots = new Map<HTMLElement, GalleryThumbSlot>();
     let renderGeneration = 0;
 
     function releaseThumbnails(): void {
-      for (const item of pinnedThumbnails.splice(0)) {
-        item.release();
+      if (thumbObserver) {
+        thumbObserver.disconnect();
+        thumbObserver = null;
       }
+      for (const slot of thumbSlots.values()) {
+        slot.loadGen += 1;
+        slot.loading = false;
+        if (slot.acquired) {
+          slot.img.removeAttribute("src");
+          slot.acquired.release();
+          slot.acquired = null;
+        }
+      }
+      thumbSlots.clear();
     }
 
     const openNewNote = (initialFile?: File | null) => {
@@ -873,7 +938,62 @@ export function activate(ctx: PluginFrontendContext): () => void {
         cardsByNote.set(c.noteId, (cardsByNote.get(c.noteId) ?? 0) + 1);
       }
 
-      for (const note of filtered) {
+      const loadThumbSlot = (slot: GalleryThumbSlot): void => {
+        if (slot.acquired || slot.loading) return;
+        slot.loading = true;
+        const reqGen = ++slot.loadGen;
+        void imageCache
+          .acquireImageUrl(slot.imageId)
+          .then((acquired) => {
+            if (signal.aborted || gen !== renderGeneration || slot.loadGen !== reqGen) {
+              acquired.release();
+              return;
+            }
+            slot.loading = false;
+            slot.acquired = acquired;
+            if (slot.img.parentElement !== slot.thumbWrap) {
+              slot.thumbWrap.replaceChildren(slot.img);
+            }
+            slot.img.src = acquired.url;
+          })
+          .catch(() => {
+            if (!signal.aborted && gen === renderGeneration && slot.loadGen === reqGen) {
+              slot.loading = false;
+              slot.thumbWrap.replaceChildren(el("span", "io-muted", "Kép nem elérhető"));
+            }
+          });
+      };
+
+      const unloadThumbSlot = (slot: GalleryThumbSlot): void => {
+        slot.loadGen += 1;
+        slot.loading = false;
+        if (slot.acquired) {
+          slot.img.removeAttribute("src");
+          slot.acquired.release();
+          slot.acquired = null;
+        }
+      };
+
+      if (typeof IntersectionObserver !== "undefined") {
+        thumbObserver = new IntersectionObserver(
+          (entries) => {
+            if (signal.aborted || gen !== renderGeneration) return;
+            for (const entry of entries) {
+              const slot = thumbSlots.get(entry.target as HTMLElement);
+              if (!slot) continue;
+              if (entry.isIntersecting) {
+                loadThumbSlot(slot);
+              } else {
+                unloadThumbSlot(slot);
+              }
+            }
+          },
+          { rootMargin: "250px 0px" },
+        );
+      }
+
+      for (let i = 0; i < filtered.length; i++) {
+        const note = filtered[i]!;
         const cardEl = el("article", "io-note-card");
         const thumbWrap = el("div", "io-note-thumb");
         const img = el("img", "io-note-thumb-img");
@@ -881,21 +1001,20 @@ export function activate(ctx: PluginFrontendContext): () => void {
         img.loading = "lazy";
         thumbWrap.append(img);
 
-        void imageCache
-          .acquireImageUrl(note.imageId)
-          .then((acquired) => {
-            if (signal.aborted || gen !== renderGeneration) {
-              acquired.release();
-              return;
-            }
-            pinnedThumbnails.push(acquired);
-            img.src = acquired.url;
-          })
-          .catch(() => {
-            if (!signal.aborted && gen === renderGeneration) {
-              thumbWrap.replaceChildren(el("span", "io-muted", "Kép nem elérhető"));
-            }
-          });
+        const slot: GalleryThumbSlot = {
+          imageId: note.imageId,
+          img,
+          thumbWrap,
+          acquired: null,
+          loadGen: 0,
+          loading: false,
+        };
+        thumbSlots.set(cardEl, slot);
+        if (thumbObserver) {
+          thumbObserver.observe(cardEl);
+        } else if (i < 60) {
+          loadThumbSlot(slot);
+        }
 
         const body = el("div", "io-note-body");
         const titleEl = el("h3", "io-note-title", note.title);
@@ -935,6 +1054,19 @@ export function activate(ctx: PluginFrontendContext): () => void {
       renderDecks(state);
       renderGallery(state);
     }
+
+    document.addEventListener(
+      "visibilitychange",
+      () => {
+        if (signal.aborted || document.hidden) return;
+        const nextDueAt = snapshot?.stats.nextDueAt ?? null;
+        if (nextDueAt !== null && Date.now() >= nextDueAt) {
+          staleDueRetries = 0;
+          void refresh();
+        }
+      },
+      { signal },
+    );
 
     observe((state, err) => {
       if (signal.aborted) return;
@@ -1134,6 +1266,19 @@ export function activate(ctx: PluginFrontendContext): () => void {
       })
       .catch(() => undefined);
 
+    document.addEventListener(
+      "visibilitychange",
+      () => {
+        if (signal.aborted || document.hidden) return;
+        const nextDueAt = snapshot?.stats.nextDueAt ?? null;
+        if (nextDueAt !== null && Date.now() >= nextDueAt) {
+          staleDueRetries = 0;
+          void refresh();
+        }
+      },
+      { signal },
+    );
+
     observe((state, err) => {
       if (signal.aborted) return;
       if (err) {
@@ -1188,6 +1333,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
   const dispose = () => {
     for (const unregister of registrations.splice(0).reverse()) unregister();
     observers.clear();
+    resetDueRefreshState();
     imageCache.disposeAll();
   };
   ctx.cleanup(dispose);

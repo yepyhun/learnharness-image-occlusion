@@ -5,12 +5,15 @@ import type {
   PluginModelSpec,
 } from "learnharness-plugin-api";
 import {
+  computeBoxIoU,
+  generateAiMaskId,
   MAX_MASK_LABEL_LEN,
   MAX_MASK_NOTE_LEN,
   MAX_TITLE_LEN,
   MIN_RECT_DIM,
   validateMasks,
 } from "./geometry.ts";
+export { computeBoxIoU } from "./geometry.ts";
 import type {
   ActiveVisionDefaultInfo,
   AiSettings,
@@ -272,22 +275,6 @@ export function extractJsonObject(text: string): Record<string, unknown> {
   throw new Error("A Vision modell válasza nem tartalmazott érvényes JSON objektumot.");
 }
 
-export function computeBoxIoU(
-  a: { x: number; y: number; w: number; h: number },
-  b: { x: number; y: number; w: number; h: number },
-): number {
-  const ix1 = Math.max(a.x, b.x);
-  const iy1 = Math.max(a.y, b.y);
-  const ix2 = Math.min(a.x + a.w, b.x + b.w);
-  const iy2 = Math.min(a.y + a.h, b.y + b.h);
-  const iw = Math.max(0, ix2 - ix1);
-  const ih = Math.max(0, iy2 - iy1);
-  const inter = iw * ih;
-  if (inter <= 0) return 0;
-  const union = a.w * a.h + b.w * b.h - inter;
-  return union > 0 ? inter / union : 0;
-}
-
 function clamp01(v: number): number {
   return Math.min(1, Math.max(0, v));
 }
@@ -305,7 +292,10 @@ interface ParsedRawBox {
   note?: string;
 }
 
-export function normalizeDetectedMasks(rawMasks: unknown): RectMask[] {
+export function normalizeDetectedMasks(
+  rawMasks: unknown,
+  idFactory: () => string = generateAiMaskId,
+): RectMask[] {
   if (!Array.isArray(rawMasks)) {
     throw new Error("A Vision modell nem adott vissza maszklistát.");
   }
@@ -412,8 +402,25 @@ export function normalizeDetectedMasks(rawMasks: unknown): RectMask[] {
     if (deduped.length >= MAX_DETECTED_MASKS) break;
   }
 
+  const usedIds = new Set<string>();
+  const nextUniqueId = (): string => {
+    for (let attempt = 0; attempt < 64; attempt++) {
+      const candidate = idFactory();
+      if (!usedIds.has(candidate)) {
+        usedIds.add(candidate);
+        return candidate;
+      }
+    }
+    let fallback = generateAiMaskId();
+    while (usedIds.has(fallback)) {
+      fallback = generateAiMaskId();
+    }
+    usedIds.add(fallback);
+    return fallback;
+  };
+
   const masks: RectMask[] = deduped.map((b, idx) => ({
-    id: `m-ai-${idx + 1}`,
+    id: nextUniqueId(),
     kind: "rect",
     x: b.x,
     y: b.y,

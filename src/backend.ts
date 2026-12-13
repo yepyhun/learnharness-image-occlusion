@@ -27,6 +27,7 @@ import {
 import {
   canIntroduceNewCard,
   countNewIntroducedToday,
+  dayBounds,
   isDue,
   previewIntervalsMs,
   rate,
@@ -269,11 +270,24 @@ function computeStreakDays(logs: StoreState["logs"], now: number, dayStart: numb
   return streak;
 }
 
+function considerNextDue(current: number | null, candidate: number): number {
+  return current === null || candidate < current ? candidate : current;
+}
+
+function nonDueCardNextDueAt(card: OcclusionCard, rollover: number): number {
+  if (card.schedule.state === 2 && card.schedule.dueDay) {
+    return Math.max(card.schedule.due, rollover);
+  }
+  return card.schedule.due;
+}
+
 function buildSnapshot(state: StoreState, now: number): StateSnapshot {
   const { settings, aiSettings, decks, notes, cards, logs } = state;
   const today = studyDay(now, settings.dayStart);
+  const rollover = dayBounds(now, settings.dayStart).end;
   const byDeck: Record<string, DeckStats> = {};
   const deckMap = new Map<string, OcclusionDeck>();
+  const noteIds = new Set<string>(notes.map((n) => n.id));
 
   for (const deck of decks) {
     deckMap.set(deck.id, deck);
@@ -287,6 +301,7 @@ function buildSnapshot(state: StoreState, now: number): StateSnapshot {
       learningCount: 0,
       reviewCount: 0,
       relearningCount: 0,
+      nextDueAt: null,
     };
   }
 
@@ -301,25 +316,38 @@ function buildSnapshot(state: StoreState, now: number): StateSnapshot {
   for (const card of cards) {
     const ds = byDeck[card.deckId];
     if (ds) ds.totalCards += 1;
+    const hasNote = noteIds.has(card.noteId);
     if (card.schedule.state === 0) {
       stateCounts.new += 1;
-      newCardsPerDeck.set(card.deckId, (newCardsPerDeck.get(card.deckId) ?? 0) + 1);
+      if (hasNote) {
+        newCardsPerDeck.set(card.deckId, (newCardsPerDeck.get(card.deckId) ?? 0) + 1);
+      }
     } else if (card.schedule.state === 1) {
       stateCounts.learning += 1;
       if (ds) ds.learningCount += 1;
-      if (ds && isDue(card.schedule, now, settings.dayStart)) ds.dueCount += 1;
+      if (ds && hasNote) {
+        if (isDue(card.schedule, now, settings.dayStart)) ds.dueCount += 1;
+        else ds.nextDueAt = considerNextDue(ds.nextDueAt ?? null, nonDueCardNextDueAt(card, rollover));
+      }
     } else if (card.schedule.state === 2) {
       stateCounts.review += 1;
       if (ds) ds.reviewCount += 1;
-      if (ds && isDue(card.schedule, now, settings.dayStart)) ds.dueCount += 1;
+      if (ds && hasNote) {
+        if (isDue(card.schedule, now, settings.dayStart)) ds.dueCount += 1;
+        else ds.nextDueAt = considerNextDue(ds.nextDueAt ?? null, nonDueCardNextDueAt(card, rollover));
+      }
     } else {
       stateCounts.relearning += 1;
       if (ds) ds.relearningCount += 1;
-      if (ds && isDue(card.schedule, now, settings.dayStart)) ds.dueCount += 1;
+      if (ds && hasNote) {
+        if (isDue(card.schedule, now, settings.dayStart)) ds.dueCount += 1;
+        else ds.nextDueAt = considerNextDue(ds.nextDueAt ?? null, nonDueCardNextDueAt(card, rollover));
+      }
     }
   }
 
   let totalDue = 0;
+  let globalNextDueAt: number | null = null;
   for (const deck of decks) {
     const ds = byDeck[deck.id]!;
     const newInDeck = newCardsPerDeck.get(deck.id) ?? 0;
@@ -327,6 +355,12 @@ function buildSnapshot(state: StoreState, now: number): StateSnapshot {
     ds.newAvailable = effectiveNew;
     ds.dueCount += effectiveNew;
     totalDue += ds.dueCount;
+    if (deck.newLimit > 0 && newInDeck > 0 && ds.newAvailable === 0) {
+      ds.nextDueAt = considerNextDue(ds.nextDueAt ?? null, rollover);
+    }
+    if (ds.nextDueAt != null) {
+      globalNextDueAt = considerNextDue(globalNextDueAt, ds.nextDueAt);
+    }
   }
 
   let reviewedToday = 0;
@@ -342,6 +376,7 @@ function buildSnapshot(state: StoreState, now: number): StateSnapshot {
     reviewedToday,
     streakDays: computeStreakDays(logs, now, settings.dayStart),
     stateCounts,
+    nextDueAt: globalNextDueAt,
   };
 
   return {
@@ -524,6 +559,8 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
 
     const rawMasks = cardMode === "recognition" && input.masks === undefined ? [] : input.masks;
     const normalizedMasks = validateMasks(rawMasks, cardMode);
+    const hasNoteProp =
+      Object.prototype.hasOwnProperty.call(input, "note") && input.note !== undefined;
     const recContent =
       cardMode === "recognition"
         ? validateRecognitionContent(input.recognitionFields, input.note)
@@ -646,6 +683,8 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
             : draftProposal!.imageHeight;
 
         const effectiveExternalKey = externalKey ?? prevNote?.externalKey;
+        const effectiveNote =
+          cardMode === "occlusion" && prevNote && !hasNoteProp ? prevNote.note : recContent.note;
         const nextNote: OcclusionNote = {
           id: noteId,
           deckId: input.deckId,
@@ -661,7 +700,7 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
           ...(cardMode === "recognition" && recContent.recognitionFields.length > 0
             ? { recognitionFields: recContent.recognitionFields }
             : {}),
-          ...(recContent.note !== undefined ? { note: recContent.note } : {}),
+          ...(effectiveNote !== undefined ? { note: effectiveNote } : {}),
           ...(effectiveExternalKey !== undefined ? { externalKey: effectiveExternalKey } : {}),
           createdAt: prevNote ? prevNote.createdAt : now,
           updatedAt: now,
@@ -747,6 +786,7 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
     const state = store.getState();
     const { settings, decks, notes, cards, logs } = state;
     const today = studyDay(now, settings.dayStart);
+    const rollover = dayBounds(now, settings.dayStart).end;
 
     const deckById = new Map(decks.map((d) => [d.id, d]));
     const noteById = new Map(notes.map((n) => [n.id, n]));
@@ -771,6 +811,8 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
       if (card.schedule.state === 0) {
         if ((newRemainingByDeck.get(deck.id) ?? 0) > 0) {
           newEligible.push(card);
+        } else if (deck.newLimit > 0) {
+          nextDueAt = considerNextDue(nextDueAt, rollover);
         }
       } else if (isDue(card.schedule, now, settings.dayStart)) {
         if (card.schedule.state === 1 || card.schedule.state === 3) {
@@ -779,9 +821,7 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
           reviewDueList.push(card);
         }
       } else {
-        if (nextDueAt === null || card.schedule.due < nextDueAt) {
-          nextDueAt = card.schedule.due;
-        }
+        nextDueAt = considerNextDue(nextDueAt, nonDueCardNextDueAt(card, rollover));
       }
     }
 

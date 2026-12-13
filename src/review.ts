@@ -1,7 +1,7 @@
 import type { PluginFrontendContext, PluginSurfaceProps, PluginWidgetHandle } from "learnharness-plugin-api";
-import { getMaskTargetKey, getMaskVisibility } from "./geometry.ts";
+import { getMaskTargetKey, getMaskVisibility, getReviewHeaderTitle } from "./geometry.ts";
 import type { AcquiredImageUrl, ImageUrlCache } from "./image-client.ts";
-import { formatIntervalHu } from "./scheduler.ts";
+import { computeDueTimerDelayMs, formatIntervalHu } from "./scheduler.ts";
 import { SvgStage } from "./svg-stage.ts";
 import type {
   NextReviewResult,
@@ -155,6 +155,16 @@ export function openReviewSurface(options: OpenReviewOptions): PluginWidgetHandl
         let toggleAllHidden = false;
         let busy = false;
         let pendingRequestIds = new Map<Rating, string>();
+        let dueTimer: number | null = null;
+        let lastScheduledDueAt: number | null = null;
+        let staleDueRetries = 0;
+
+        function clearDueTimer(): void {
+          if (dueTimer !== null) {
+            window.clearTimeout(dueTimer);
+            dueTimer = null;
+          }
+        }
 
         function releaseCurrentImage(): void {
           if (currentImage) {
@@ -236,13 +246,22 @@ export function openReviewSurface(options: OpenReviewOptions): PluginWidgetHandl
           const matching = currentNote.masks.filter(
             (m) => getMaskTargetKey(m) === currentCard!.targetKey && (m.label || m.note),
           );
-          if (matching.length === 0) {
+          const sharedNote = currentNote.note?.trim();
+          if (matching.length === 0 && !sharedNote) {
             noteCallout.hidden = true;
             return;
           }
           for (const m of matching) {
             if (m.label) noteCallout.append(el("strong", "io-callout-label", m.label));
             if (m.note) noteCallout.append(el("p", "io-callout-note", m.note));
+          }
+          if (sharedNote) {
+            const noteRow = el("div", "io-rec-answer-row");
+            noteRow.append(
+              el("strong", "io-callout-label", "Jegyzet"),
+              el("p", "io-callout-note", sharedNote),
+            );
+            noteCallout.append(noteRow);
           }
           noteCallout.hidden = false;
         }
@@ -315,13 +334,15 @@ export function openReviewSurface(options: OpenReviewOptions): PluginWidgetHandl
         }
 
         function revealAnswer(): void {
-          if (!currentCard || revealed || busy) return;
+          if (!currentCard || !currentNote || revealed || busy) return;
           revealed = true;
+          titleEl.textContent = getReviewHeaderTitle(currentNote, true);
           renderStageMasks();
           renderActions();
         }
 
         async function showItem(card: OcclusionCard, note: OcclusionNote, counterText: string): Promise<void> {
+          clearDueTimer();
           currentCard = card;
           currentNote = note;
           revealed = false;
@@ -329,7 +350,7 @@ export function openReviewSurface(options: OpenReviewOptions): PluginWidgetHandl
           pendingRequestIds.clear();
           showError("");
 
-          titleEl.textContent = note.title;
+          titleEl.textContent = getReviewHeaderTitle(note, false);
           counterEl.textContent = counterText;
           emptyBox.hidden = true;
           stageWrap.hidden = false;
@@ -351,6 +372,7 @@ export function openReviewSurface(options: OpenReviewOptions): PluginWidgetHandl
         }
 
         function showEmpty(heading: string, detail: string): void {
+          clearDueTimer();
           releaseCurrentImage();
           stage.clearImage();
           currentCard = null;
@@ -367,11 +389,13 @@ export function openReviewSurface(options: OpenReviewOptions): PluginWidgetHandl
             el("p", "io-muted", detail),
           );
           emptyBox.hidden = false;
+          titleEl.textContent = isPractice ? "Gyakorlás" : "Ismétlés";
           counterEl.textContent = "";
         }
 
         async function loadNextFsrs(): Promise<void> {
           if (signal.aborted) return;
+          clearDueTimer();
           busy = true;
           try {
             const res = await ctx.call<NextReviewResult>("next-review", { deckId, noteId });
@@ -383,8 +407,32 @@ export function openReviewSurface(options: OpenReviewOptions): PluginWidgetHandl
                 ? `Következő esedékes kártya: ${formatIntervalHu(Math.max(0, res.nextDueAt - Date.now()))} múlva.`
                 : "Nincs több esedékes kártya ebben a nézetben.";
               showEmpty("Mára minden esedékes kártyával végeztél!", detail);
+              if (res.nextDueAt) {
+                if (res.nextDueAt !== lastScheduledDueAt) {
+                  staleDueRetries = 0;
+                  lastScheduledDueAt = res.nextDueAt;
+                }
+                const delay = computeDueTimerDelayMs(res.nextDueAt, Date.now(), {
+                  staleRetries: staleDueRetries,
+                });
+                if (delay !== null && !signal.aborted) {
+                  dueTimer = window.setTimeout(() => {
+                    dueTimer = null;
+                    if (signal.aborted || busy || currentCard) return;
+                    if (lastScheduledDueAt !== null && Date.now() >= lastScheduledDueAt) {
+                      staleDueRetries += 1;
+                    }
+                    void loadNextFsrs();
+                  }, delay);
+                }
+              } else {
+                lastScheduledDueAt = null;
+                staleDueRetries = 0;
+              }
               return;
             }
+            lastScheduledDueAt = null;
+            staleDueRetries = 0;
             currentTicket = res.item;
             await showItem(res.item.card, res.item.note, `Hátralévő: ${res.remainingDue}`);
           } catch (cause) {
@@ -495,6 +543,27 @@ export function openReviewSurface(options: OpenReviewOptions): PluginWidgetHandl
           { signal },
         );
 
+        if (!isPractice) {
+          document.addEventListener(
+            "visibilitychange",
+            () => {
+              if (
+                signal.aborted ||
+                document.hidden ||
+                busy ||
+                currentCard ||
+                lastScheduledDueAt === null ||
+                Date.now() < lastScheduledDueAt
+              ) {
+                return;
+              }
+              staleDueRetries = 0;
+              void loadNextFsrs();
+            },
+            { signal },
+          );
+        }
+
         if (isPractice) {
           void loadPractice();
         } else {
@@ -502,6 +571,7 @@ export function openReviewSurface(options: OpenReviewOptions): PluginWidgetHandl
         }
 
         return () => {
+          clearDueTimer();
           actionsRenderScope?.abort();
           scope.abort();
           releaseCurrentImage();

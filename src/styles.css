@@ -3,9 +3,9 @@
   --io-amber: #f59e0b;
   --io-green: #22c55e;
   --io-blue: #3b82f6;
-  --io-target-fill: rgba(249, 115, 22, 0.88);
+  --io-target-fill: #f97316;
   --io-target-stroke: #ea580c;
-  --io-mask-fill: rgba(250, 204, 21, 0.86);
+  --io-mask-fill: #facc15;
   --io-mask-stroke: #ca8a04;
   --io-editor-fill: rgba(59, 130, 246, 0.42);
   --io-editor-stroke: #2563eb;
@@ -611,6 +611,8 @@
 
 .io-mask-target .io-mask-shape {
   fill: var(--io-target-fill);
+  fill-opacity: 1;
+  opacity: 1;
   stroke: var(--io-target-stroke);
   stroke-width: 3;
   vector-effect: non-scaling-stroke;
@@ -618,6 +620,8 @@
 
 .io-mask-occluded .io-mask-shape {
   fill: var(--io-mask-fill);
+  fill-opacity: 1;
+  opacity: 1;
   stroke: var(--io-mask-stroke);
   stroke-width: 2;
   vector-effect: non-scaling-stroke;

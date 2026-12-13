@@ -534,3 +534,212 @@ export function getMaskVisibility(
   if (isTarget) return "revealed-target";
   return mode === "hide-all-guess-one" ? "occluded" : "hidden";
 }
+
+export interface NormalizedBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export function computeBoxIoU(a: NormalizedBox, b: NormalizedBox): number {
+  const ix1 = Math.max(a.x, b.x);
+  const iy1 = Math.max(a.y, b.y);
+  const ix2 = Math.min(a.x + a.w, b.x + b.w);
+  const iy2 = Math.min(a.y + a.h, b.y + b.h);
+  const iw = Math.max(0, ix2 - ix1);
+  const ih = Math.max(0, iy2 - iy1);
+  const inter = iw * ih;
+  if (inter <= 0) return 0;
+  const union = a.w * a.h + b.w * b.h - inter;
+  return union > 0 ? Math.min(1, inter / union) : 0;
+}
+
+export function maskBoundingBox(mask: OcclusionMask): NormalizedBox {
+  if (mask.kind === "rect") {
+    return { x: mask.x, y: mask.y, w: mask.w, h: mask.h };
+  }
+  if (mask.points.length === 0) {
+    return { x: 0, y: 0, w: 0, h: 0 };
+  }
+  let minX = mask.points[0]!.x;
+  let minY = mask.points[0]!.y;
+  let maxX = minX;
+  let maxY = minY;
+  for (let i = 1; i < mask.points.length; i++) {
+    const p = mask.points[i]!;
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y > maxY) maxY = p.y;
+  }
+  return { x: minX, y: minY, w: Math.max(0, maxX - minX), h: Math.max(0, maxY - minY) };
+}
+
+export function generateAiMaskId(): string {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return `m-ai-${globalThis.crypto.randomUUID().replace(/-/g, "").slice(0, 8)}`;
+  }
+  const hex = Math.floor(Math.random() * 0x1_0000_0000)
+    .toString(16)
+    .padStart(8, "0");
+  return `m-ai-${hex}`;
+}
+
+function normalizeMaskLabel(label?: string): string {
+  if (!label) return "";
+  return label
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function computeLabelSimilarity(normA: string, normB: string): number {
+  if (!normA || !normB) return 0;
+  if (normA === normB) return 1;
+  const setA = new Set(normA.split(" "));
+  const setB = new Set(normB.split(" "));
+  let inter = 0;
+  for (const tok of setA) {
+    if (setB.has(tok)) inter += 1;
+  }
+  const union = setA.size + setB.size - inter;
+  return union > 0 ? inter / union : 0;
+}
+
+export function reconcileMasks(
+  existingMasks: readonly OcclusionMask[],
+  incomingMasks: readonly RectMask[],
+  idFactory: () => string = generateAiMaskId,
+): RectMask[] {
+  const existingNormLabels = existingMasks.map((m) => normalizeMaskLabel(m.label));
+  const incomingNormLabels = incomingMasks.map((m) => normalizeMaskLabel(m.label));
+
+  const existingLabelCounts = new Map<string, number>();
+  for (const lbl of existingNormLabels) {
+    if (lbl) existingLabelCounts.set(lbl, (existingLabelCounts.get(lbl) ?? 0) + 1);
+  }
+  const incomingLabelCounts = new Map<string, number>();
+  for (const lbl of incomingNormLabels) {
+    if (lbl) incomingLabelCounts.set(lbl, (incomingLabelCounts.get(lbl) ?? 0) + 1);
+  }
+
+  const existingBoxes = existingMasks.map((m) => maskBoundingBox(m));
+
+  interface PairCandidate {
+    ei: number;
+    ii: number;
+    score: number;
+    iou: number;
+  }
+  const candidates: PairCandidate[] = [];
+
+  for (let ei = 0; ei < existingMasks.length; ei++) {
+    const eBox = existingBoxes[ei]!;
+    const eCx = eBox.x + eBox.w / 2;
+    const eCy = eBox.y + eBox.h / 2;
+    const eLbl = existingNormLabels[ei]!;
+
+    for (let ii = 0; ii < incomingMasks.length; ii++) {
+      const iMask = incomingMasks[ii]!;
+      const iCx = iMask.x + iMask.w / 2;
+      const iCy = iMask.y + iMask.h / 2;
+      const iLbl = incomingNormLabels[ii]!;
+
+      const iou = computeBoxIoU(eBox, iMask);
+      const centerDist = Math.hypot(eCx - iCx, eCy - iCy);
+      const labelSim = computeLabelSimilarity(eLbl, iLbl);
+
+      const eligible =
+        iou >= 0.35 ||
+        (iou >= 0.15 && centerDist <= 0.06 && labelSim >= 0.8) ||
+        (labelSim === 1 &&
+          centerDist <= 0.10 &&
+          existingLabelCounts.get(eLbl) === 1 &&
+          incomingLabelCounts.get(iLbl) === 1);
+
+      if (!eligible) continue;
+
+      const score = 0.65 * iou + 0.25 * labelSim + 0.10 * Math.max(0, 1 - centerDist / 0.15);
+      candidates.push({ ei, ii, score, iou });
+    }
+  }
+
+  candidates.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (b.iou !== a.iou) return b.iou - a.iou;
+    if (a.ei !== b.ei) return a.ei - b.ei;
+    return a.ii - b.ii;
+  });
+
+  const matchedExisting = new Set<number>();
+  const matchByIncoming = new Map<number, OcclusionMask>();
+  for (const c of candidates) {
+    if (matchedExisting.has(c.ei) || matchByIncoming.has(c.ii)) continue;
+    matchedExisting.add(c.ei);
+    matchByIncoming.set(c.ii, existingMasks[c.ei]!);
+  }
+
+  const usedIds = new Set<string>(existingMasks.map((m) => m.id));
+  const nextFreshId = (): string => {
+    for (let attempt = 0; attempt < 64; attempt++) {
+      const candidate = idFactory();
+      if (!usedIds.has(candidate)) {
+        usedIds.add(candidate);
+        return candidate;
+      }
+    }
+    let fallback = generateAiMaskId();
+    while (usedIds.has(fallback)) {
+      fallback = generateAiMaskId();
+    }
+    usedIds.add(fallback);
+    return fallback;
+  };
+
+  const assembled: RectMask[] = incomingMasks.map((inc, ii) => {
+    const matched = matchByIncoming.get(ii);
+    if (matched) {
+      const label = inc.label ?? matched.label;
+      const note = inc.note ?? matched.note;
+      return {
+        id: matched.id,
+        kind: "rect",
+        x: inc.x,
+        y: inc.y,
+        w: inc.w,
+        h: inc.h,
+        groupId: matched.groupId,
+        order: inc.order,
+        ...(label !== undefined ? { label } : {}),
+        ...(note !== undefined ? { note } : {}),
+      };
+    }
+    return {
+      id: nextFreshId(),
+      kind: "rect",
+      x: inc.x,
+      y: inc.y,
+      w: inc.w,
+      h: inc.h,
+      groupId: null,
+      order: inc.order,
+      ...(inc.label !== undefined ? { label: inc.label } : {}),
+      ...(inc.note !== undefined ? { note: inc.note } : {}),
+    };
+  });
+
+  return normalizeMaskGroups(assembled) as RectMask[];
+}
+
+export function getReviewHeaderTitle(
+  note: Pick<OcclusionNote, "title" | "cardMode">,
+  revealed: boolean,
+): string {
+  if (resolveCardMode(note.cardMode) === "recognition" && !revealed) {
+    return "Felismerés";
+  }
+  return note.title;
+}

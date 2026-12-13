@@ -217,13 +217,13 @@ function renderSvgShapes(note: OcclusionNote, targetKey: string, revealed: boole
     let fill: string;
     let stroke: string;
     if (state === "target") {
-      fill = "rgba(249,115,22,0.92)";
+      fill = "#f97316";
       stroke = "#ea580c";
     } else if (state === "revealed-target") {
       fill = "rgba(34,197,94,0.16)";
       stroke = "#22c55e";
     } else {
-      fill = "rgba(250,204,21,0.90)";
+      fill = "#facc15";
       stroke = "#ca8a04";
     }
 
@@ -264,7 +264,7 @@ function renderCardHtml(note: OcclusionNote, card: OcclusionCard, revealed: bool
       const promptHtml = cues.length > 0
         ? `<div style="margin-top:8px;opacity:0.85">Azonosítsd: ${cues.join(" · ")}</div>`
         : `<div style="margin-top:8px;opacity:0.85">Azonosítsd a képen látható struktúrákat és főbb jellemzőket.</div>`;
-      return `${titleHtml}${cleanImgHtml}${promptHtml}`;
+      return `${cleanImgHtml}${promptHtml}`;
     }
 
     const answerRows: string[] = [];
@@ -304,6 +304,11 @@ function renderCardHtml(note: OcclusionNote, card: OcclusionCard, revealed: bool
     if (label) chunks.push(`<strong>${renderAnkiText(label)}</strong>`);
     if (maskNote) chunks.push(`<div>${renderAnkiText(maskNote)}</div>`);
     targetAnnotations.push(`<div style="margin-top:6px">${chunks.join("")}</div>`);
+  }
+
+  const sharedNote = note.note?.trim();
+  if (sharedNote) {
+    targetAnnotations.push(`<div style="margin-top:8px">${renderAnkiText(sharedNote)}</div>`);
   }
 
   const extraHtml = targetAnnotations.length > 0

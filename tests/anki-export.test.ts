@@ -484,6 +484,72 @@ describe("EARS-04: Anki TSV headers, stable GUID, HTML-escape, single-pass MathJ
     assert.equal((row3[1]!.match(/#ca8a04/g) ?? []).length, 0);
     assert.equal((row3[2]!.match(/#22c55e/g) ?? []).length, 1);
     assert.equal((row3[2]!.match(/#ca8a04/g) ?? []).length, 0);
+
+    // W1: Active review SVG fills are 100% opaque (#f97316 / #facc15); revealed target stays translucent
+    assert.equal(row1[1]!.includes('fill="#f97316"'), true, "Target fill must be opaque #f97316");
+    assert.equal(row1[1]!.includes('fill="#facc15"'), true, "Occluded fill must be opaque #facc15");
+    assert.equal(row1[1]!.includes("rgba(249,115,22"), false, "Target fill must NOT be translucent rgba");
+    assert.equal(row1[1]!.includes("rgba(250,204,21"), false, "Occluded fill must NOT be translucent rgba");
+    assert.equal(row1[2]!.includes('fill="rgba(34,197,94,0.16)"'), true, "Revealed target must stay translucent");
+  });
+
+  it("W2: exports shared occlusion note.note on Anki back even when masks have 0 per-mask label/note annotations", () => {
+    const imageId = crypto.randomUUID();
+    const state: StoreState = {
+      version: 1,
+      revision: 1,
+      settings: { retention: 0.9, learningSteps: [1, 10], relearningSteps: [10], dayStart: 4, defaultNewLimit: 20 },
+      aiSettings: { visionModel: null, autoDetectOnPaste: false },
+      decks: [{ id: "d1", name: "Deck A", newLimit: 20, createdAt: 1, updatedAt: 1 }],
+      notes: [
+        {
+          id: "n1",
+          deckId: "d1",
+          title: "Diagram Shared Note",
+          imageId,
+          imageExt: "png",
+          imageMime: "image/png",
+          imageWidth: 400,
+          imageHeight: 300,
+          mode: "hide-all-guess-one",
+          masks: [{ id: "m1", kind: "rect", x: 0.1, y: 0.1, w: 0.2, h: 0.2, groupId: null, order: 0 }],
+          note: "Shared card explanation pH < 7.4",
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      cards: [
+        {
+          id: "c1",
+          noteId: "n1",
+          deckId: "d1",
+          targetKey: "mask:m1",
+          schedule: {
+            due: 0,
+            stability: 0,
+            difficulty: 0,
+            elapsed_days: 0,
+            scheduled_days: 0,
+            reps: 0,
+            lapses: 0,
+            learning_steps: 0,
+            state: 0,
+            last_review: null,
+          },
+          createdAt: 1,
+        },
+      ],
+      logs: [],
+      proposals: [],
+      pendingImageRemovals: [],
+      recentRateRequests: [],
+    };
+    const res = buildAnkiExportZip(state, "/virtual", { readImage: () => PNG_BYTES });
+    const entries = parseZipBinary(res.zipBytes);
+    const tsv = new TextDecoder().decode(entries.find((e) => e.name === "anki-import.tsv")!.data);
+    const row = parseTsvLine(tsv.trimEnd().split("\n")[5]!);
+    assert.equal(row[1]!.includes("Shared card explanation"), false, "Front must not reveal shared note");
+    assert.equal(row[2]!.includes("Shared card explanation pH &lt; 7.4"), true, "Back must display shared note even with 0 mask annotations");
   });
 
   it("filters orphan cards BEFORE empty check and enforces incremental byte budget after EVERY readOwnedImage", () => {

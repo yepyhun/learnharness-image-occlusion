@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { ModelCatalogResponse, PluginInference, PluginInferenceRequest } from "learnharness-plugin-api";
 import {
+  computeBoxIoU,
   detectOcclusionMasks,
   extractJsonObject,
   isEligibleVisionModel,
@@ -378,5 +379,21 @@ describe("EARS-02: Coordinate conversion, IoU deduplication & single structured 
     assert.equal(result.mode, "hide-all-guess-one");
     assert.equal(result.masks.length, 2);
     assert.equal(result.modelUsed, "antigravity/gemini-3-flash");
+  });
+
+  it("B2: assigns non-positional unique m-ai-<hex> IDs across runs and re-exports computeBoxIoU", () => {
+    assert.equal(computeBoxIoU({ x: 0.1, y: 0.1, w: 0.2, h: 0.2 }, { x: 0.1, y: 0.1, w: 0.2, h: 0.2 }), 1);
+    const input = [
+      { box_2d: [100, 100, 200, 300], label: "Item A" },
+      { box_2d: [400, 400, 500, 600], label: "Item B" },
+    ];
+    const run1 = normalizeDetectedMasks(input);
+    const run2 = normalizeDetectedMasks(input);
+
+    for (const m of [...run1, ...run2]) {
+      assert.match(m.id, /^m-ai-[0-9a-f]{8}$/, `Expected non-positional m-ai-<hex8>, got ${m.id}`);
+    }
+    const allIds = new Set([...run1.map((m) => m.id), ...run2.map((m) => m.id)]);
+    assert.equal(allIds.size, 4, "Two runs must generate distinct non-positional IDs with 0 collisions");
   });
 });

@@ -140,17 +140,19 @@ function learningInfo(
   settings: NormalizedSchedulerOptions,
 ): { minutes: number; step: number } {
   const steps = schedule.state === 2 || schedule.state === 3 ? settings.relearningSteps : settings.learningSteps;
-  let step = schedule.learning_steps || 0;
-  if (schedule.state === 1 && rating >= 3) step += 1;
+  const step = schedule.learning_steps || 0;
   if (steps.length === 0 || step >= steps.length) return { minutes: 0, step: 0 };
   const currentStep = steps[step]!;
   if (schedule.state === 2) return { minutes: currentStep, step: 0 };
   if (rating === 1) return { minutes: steps[0]!, step: 0 };
   if (rating === 2) {
-    return {
-      minutes: Math.round(steps.length === 1 ? steps[0]! * 1.5 : (steps[0]! + steps[1]!) / 2),
-      step,
-    };
+    if (step === 0) {
+      return {
+        minutes: Math.round(steps.length === 1 ? steps[0]! * 1.5 : (steps[0]! + steps[1]!) / 2),
+        step,
+      };
+    }
+    return { minutes: Math.round(steps[step]!), step };
   }
   const nextStep = steps[step + 1];
   if (rating === 3 && nextStep !== undefined) return { minutes: Math.round(nextStep), step: step + 1 };
@@ -286,6 +288,23 @@ export function countNewIntroducedToday(logs: readonly ReviewLog[], deckId: stri
 export function canIntroduceNewCard(deck: OcclusionDeck, logs: readonly ReviewLog[], day: string): boolean {
   if (deck.newLimit <= 0) return false;
   return countNewIntroducedToday(logs, deck.id, day) < deck.newLimit;
+}
+
+export function computeDueTimerDelayMs(
+  nextDueAt: number | null | undefined,
+  now: number,
+  opts?: { cushionMs?: number; minDelayMs?: number; maxDelayMs?: number; staleRetries?: number },
+): number | null {
+  if (nextDueAt == null || !Number.isFinite(nextDueAt)) return null;
+  const cushionMs = opts?.cushionMs ?? 250;
+  const minDelayMs = opts?.minDelayMs ?? 250;
+  const maxDelayMs = opts?.maxDelayMs ?? 2_147_000_000;
+  const staleRetries = opts?.staleRetries ?? 0;
+  if (nextDueAt <= now && staleRetries > 0) {
+    return Math.min(60_000, 1_000 * 2 ** Math.min(staleRetries - 1, 6));
+  }
+  const raw = nextDueAt - now + cushionMs;
+  return Math.min(maxDelayMs, Math.max(minDelayMs, Math.ceil(raw)));
 }
 
 export function formatIntervalHu(ms: number): string {

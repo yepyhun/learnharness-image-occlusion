@@ -8,6 +8,9 @@ import {
   shoelaceArea,
   getMaskVisibility,
   getMaskTargetKey,
+  computeBoxIoU,
+  reconcileMasks,
+  getReviewHeaderTitle,
 } from "../src/geometry.ts";
 import { createSchedule, rate } from "../src/scheduler.ts";
 import type { OcclusionCard, OcclusionMask, OcclusionNote } from "../src/types.ts";
@@ -229,5 +232,111 @@ describe("EARS-03: validateMasks, geometry hit-testing & mode visibility", () =>
     // hide-one-guess-one: non-target is hidden
     assert.equal(getMaskVisibility(poly, key, "hide-one-guess-one", false, false), "hidden");
     assert.equal(getMaskVisibility(rect, key, "hide-one-guess-one", false, false), "target");
+  });
+});
+
+describe("B2 & W3: reconcileMasks identity/group preservation, computeBoxIoU & getReviewHeaderTitle", () => {
+  it("B2: dropping 1st mask preserves 2nd & 3rd mask IDs, Anki card GUIDs, and FSRS schedules via syncNoteCards", () => {
+    const t0 = Date.UTC(2026, 4, 10, 10, 0, 0);
+    const mA: OcclusionMask = { id: "m-alpha", kind: "rect", x: 0.1, y: 0.1, w: 0.2, h: 0.1, groupId: null, order: 0, label: "Alpha", note: "Note A" };
+    const mB: OcclusionMask = { id: "m-beta", kind: "rect", x: 0.4, y: 0.2, w: 0.2, h: 0.1, groupId: null, order: 1, label: "Beta", note: "Note B" };
+    const mC: OcclusionMask = { id: "m-gamma", kind: "rect", x: 0.7, y: 0.5, w: 0.2, h: 0.1, groupId: null, order: 2, label: "Gamma", note: "Note C" };
+    const oldNote = makeNote([mA, mB, mC]);
+
+    const schedB = rate(createSchedule(t0), 4, t0);
+    const schedC = rate(createSchedule(t0), 3, t0);
+    const existingCards: OcclusionCard[] = [
+      { id: "guid-A", noteId: "note-1", deckId: "deck-1", targetKey: "mask:m-alpha", schedule: createSchedule(t0), createdAt: t0 },
+      { id: "guid-B", noteId: "note-1", deckId: "deck-1", targetKey: "mask:m-beta", schedule: schedB, createdAt: t0 },
+      { id: "guid-C", noteId: "note-1", deckId: "deck-1", targetKey: "mask:m-gamma", schedule: schedC, createdAt: t0 },
+    ];
+
+    // AI redetection omits Alpha, jitters Beta & Gamma slightly, and adds Delta at top
+    const incoming = [
+      { id: "tmp-0", kind: "rect" as const, x: 0.05, y: 0.75, w: 0.2, h: 0.1, groupId: null, order: 0, label: "Delta" },
+      { id: "tmp-1", kind: "rect" as const, x: 0.41, y: 0.205, w: 0.19, h: 0.1, groupId: null, order: 1, label: "Beta" },
+      { id: "tmp-2", kind: "rect" as const, x: 0.695, y: 0.505, w: 0.205, h: 0.095, groupId: null, order: 2 },
+    ];
+
+    let seq = 0;
+    const reconciled = reconcileMasks(oldNote.masks, incoming, () => `m-new-${++seq}`);
+    assert.equal(reconciled.length, 3);
+    assert.equal(reconciled[0]!.id, "m-new-1");
+    assert.notEqual(reconciled[0]!.id, "m-alpha");
+    assert.equal(reconciled[1]!.id, "m-beta");
+    assert.equal(reconciled[1]!.note, "Note B");
+    assert.equal(reconciled[2]!.id, "m-gamma");
+    assert.equal(reconciled[2]!.label, "Gamma");
+    assert.equal(reconciled[2]!.note, "Note C");
+
+    const { nextCards } = syncNoteCards(oldNote, reconciled, existingCards, "deck-1", t0 + 10_000);
+    const cardB = nextCards.find((c) => c.targetKey === "mask:m-beta")!;
+    const cardC = nextCards.find((c) => c.targetKey === "mask:m-gamma")!;
+    const cardD = nextCards.find((c) => c.targetKey === "mask:m-new-1")!;
+    assert.equal(cardB.id, "guid-B");
+    assert.deepEqual(cardB.schedule, schedB);
+    assert.equal(cardC.id, "guid-C");
+    assert.deepEqual(cardC.schedule, schedC);
+    assert.equal(cardD.schedule.state, 0);
+    assert.notEqual(cardD.id, "guid-A");
+  });
+
+  it("B2: normalizes lone surviving group member to groupId: null and enforces upfront global label uniqueness", () => {
+    const t0 = Date.UTC(2026, 4, 10, 10, 0, 0);
+    const g1: OcclusionMask = { id: "m-g1", kind: "rect", x: 0.1, y: 0.1, w: 0.2, h: 0.1, groupId: "grp-1", order: 0, label: "Left Part" };
+    const g2: OcclusionMask = { id: "m-g2", kind: "rect", x: 0.5, y: 0.1, w: 0.2, h: 0.1, groupId: "grp-1", order: 1, label: "Right Part" };
+    const oldNote = makeNote([g1, g2]);
+    const groupSched = rate(createSchedule(t0), 4, t0);
+    const existingCards: OcclusionCard[] = [
+      { id: "guid-grp1", noteId: "note-1", deckId: "deck-1", targetKey: "group:grp-1", schedule: groupSched, createdAt: t0 },
+    ];
+
+    // Only g2 survives redetection
+    const reconciled = reconcileMasks([g1, g2], [
+      { id: "tmp-1", kind: "rect", x: 0.505, y: 0.1, w: 0.2, h: 0.1, groupId: null, order: 0, label: "Right Part" },
+    ]);
+    assert.equal(reconciled.length, 1);
+    assert.equal(reconciled[0]!.id, "m-g2");
+    assert.equal(reconciled[0]!.groupId, null, "Lone surviving group member must be normalized to groupId: null");
+
+    // syncNoteCards Branch (b) still preserves group card GUID and schedule via oldMaskById
+    const { nextCards } = syncNoteCards(oldNote, reconciled, existingCards, "deck-1", t0 + 5_000);
+    assert.equal(nextCards.length, 1);
+    assert.equal(nextCards[0]!.id, "guid-grp1");
+    assert.equal(nextCards[0]!.targetKey, "mask:m-g2");
+    assert.deepEqual(nextCards[0]!.schedule, groupSched);
+
+    // Duplicate labels in existing set must NOT match via 3rd label-only gate when IoU is 0
+    const dupExisting: OcclusionMask[] = [
+      { id: "dup-1", kind: "rect", x: 0.1, y: 0.1, w: 0.08, h: 0.05, groupId: null, order: 0, label: "Node" },
+      { id: "dup-2", kind: "rect", x: 0.8, y: 0.8, w: 0.08, h: 0.05, groupId: null, order: 1, label: "Node" },
+    ];
+    let n = 0;
+    const dupReconciled = reconcileMasks(
+      dupExisting,
+      [{ id: "in-1", kind: "rect", x: 0.18, y: 0.1, w: 0.08, h: 0.05, groupId: null, order: 0, label: "Node" }],
+      () => `fresh-${++n}`,
+    );
+    assert.equal(dupReconciled[0]!.id, "fresh-1", "Non-unique label must NOT match across zero IoU");
+
+    // Globally unique label with centerDist <= 0.10 (and low/zero IoU) MUST match
+    const uniqueExisting: OcclusionMask[] = [
+      { id: "uniq-1", kind: "rect", x: 0.1, y: 0.1, w: 0.05, h: 0.05, groupId: null, order: 0, label: "Címke Á" },
+    ];
+    const uniqueReconciled = reconcileMasks(
+      uniqueExisting,
+      [{ id: "in-2", kind: "rect", x: 0.16, y: 0.1, w: 0.05, h: 0.05, groupId: null, order: 0, label: "  cimke   a " }],
+      () => "fresh-unexpected",
+    );
+    assert.equal(uniqueReconciled[0]!.id, "uniq-1");
+    assert.equal(computeBoxIoU({ x: 0, y: 0, w: 0.2, h: 0.2 }, { x: 0, y: 0, w: 0.2, h: 0.2 }), 1);
+    assert.equal(computeBoxIoU({ x: 0, y: 0, w: 0.1, h: 0.1 }, { x: 0.5, y: 0.5, w: 0.1, h: 0.1 }), 0);
+  });
+
+  it("W3: getReviewHeaderTitle masks recognition title before reveal and restores on reveal", () => {
+    assert.equal(getReviewHeaderTitle({ title: "Sample Specimen Alpha", cardMode: "recognition" }, false), "Felismerés");
+    assert.equal(getReviewHeaderTitle({ title: "Sample Specimen Alpha", cardMode: "recognition" }, true), "Sample Specimen Alpha");
+    assert.equal(getReviewHeaderTitle({ title: "Diagram Beta", cardMode: "occlusion" }, false), "Diagram Beta");
+    assert.equal(getReviewHeaderTitle({ title: "Diagram Beta", cardMode: undefined }, false), "Diagram Beta");
   });
 });

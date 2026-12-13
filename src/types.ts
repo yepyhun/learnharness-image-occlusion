@@ -189,6 +189,7 @@ export interface DeckStats {
   learningCount: number;
   reviewCount: number;
   relearningCount: number;
+  nextDueAt?: number | null;
 }
 
 export interface GlobalStats {
@@ -204,6 +205,7 @@ export interface GlobalStats {
     review: number;
     relearning: number;
   };
+  nextDueAt?: number | null;
 }
 
 export interface StateSnapshot {

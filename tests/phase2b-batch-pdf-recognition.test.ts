@@ -492,6 +492,13 @@ describe("Phase 2B-3: Anki ZIP export for recognition cards (stable GUID, 1x med
     assert.equal(recRow.includes("pH &lt; 7.35"), true);
     // Recognition card should have clean img without SVG occlusion overlay
     assert.equal(recRow.includes("<svg "), false);
+    // W3: Recognition Anki front MUST omit note.title, back MUST include note.title
+    const recCols = recRow.split("\t");
+    assert.equal(recCols[1]!.includes("Minta diagram &lt;A&gt;"), false, "Recognition Anki front must NOT leak note.title");
+    assert.equal(recCols[2]!.includes("Minta diagram &lt;A&gt;"), true, "Recognition Anki back must include note.title");
+    // Occlusion card still shows title on front
+    const occCols = dataLines[1]!.split("\t");
+    assert.equal(occCols[1]!.includes("Ugyanaz a kép maszkkal"), true, "Occlusion Anki front keeps note.title");
   });
 });
 

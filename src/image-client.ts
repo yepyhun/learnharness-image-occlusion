@@ -357,11 +357,24 @@ export class ImageUrlCache {
   private readonly maxEntries: number;
   private readonly entries = new Map<string, CacheEntry>();
   private readonly inflight = new Map<string, Promise<string>>();
+  private readonly inflightWaiters = new Map<string, number>();
   private disposed = false;
 
   constructor(ctx: PluginFrontendContext, maxEntries = DEFAULT_CACHE_MAX_ENTRIES) {
     this.ctx = ctx;
     this.maxEntries = maxEntries;
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  get pinnedCount(): number {
+    let count = 0;
+    for (const entry of this.entries.values()) {
+      if (entry.refCount > 0) count += 1;
+    }
+    return count;
   }
 
   private touch(imageId: string, entry: CacheEntry): void {
@@ -373,7 +386,7 @@ export class ImageUrlCache {
     if (this.entries.size <= this.maxEntries) return;
     for (const [id, entry] of this.entries) {
       if (this.entries.size <= this.maxEntries) break;
-      if (entry.refCount <= 0) {
+      if (entry.refCount <= 0 && (this.inflightWaiters.get(id) ?? 0) === 0) {
         this.entries.delete(id);
         URL.revokeObjectURL(entry.url);
       }
@@ -417,30 +430,42 @@ export class ImageUrlCache {
       this.inflight.set(imageId, pending);
     }
 
-    let url: string;
+    this.inflightWaiters.set(imageId, (this.inflightWaiters.get(imageId) ?? 0) + 1);
+    let entry: CacheEntry;
     try {
-      url = await pending;
-    } finally {
-      if (this.inflight.get(imageId) === pending) {
-        this.inflight.delete(imageId);
+      let url: string;
+      try {
+        url = await pending;
+      } finally {
+        if (this.inflight.get(imageId) === pending) {
+          this.inflight.delete(imageId);
+        }
       }
+
+      if (this.disposed) {
+        URL.revokeObjectURL(url);
+        throw new Error("ImageUrlCache disposed");
+      }
+
+      const cached = this.entries.get(imageId);
+      if (!cached) {
+        entry = { url, refCount: 0 };
+        this.entries.set(imageId, entry);
+      } else {
+        entry = cached;
+        if (entry.url !== url) {
+          URL.revokeObjectURL(url);
+        }
+      }
+
+      entry.refCount += 1;
+      this.touch(imageId, entry);
+    } finally {
+      const next = (this.inflightWaiters.get(imageId) ?? 1) - 1;
+      if (next <= 0) this.inflightWaiters.delete(imageId);
+      else this.inflightWaiters.set(imageId, next);
     }
 
-    if (this.disposed) {
-      URL.revokeObjectURL(url);
-      throw new Error("ImageUrlCache disposed");
-    }
-
-    let entry = this.entries.get(imageId);
-    if (!entry) {
-      entry = { url, refCount: 0 };
-      this.entries.set(imageId, entry);
-    } else if (entry.url !== url) {
-      URL.revokeObjectURL(url);
-    }
-
-    entry.refCount += 1;
-    this.touch(imageId, entry);
     this.evictUnpinned();
 
     let released = false;
@@ -457,7 +482,7 @@ export class ImageUrlCache {
 
   invalidate(imageId: string): void {
     const entry = this.entries.get(imageId);
-    if (entry && entry.refCount <= 0) {
+    if (entry && entry.refCount <= 0 && (this.inflightWaiters.get(imageId) ?? 0) === 0) {
       this.entries.delete(imageId);
       URL.revokeObjectURL(entry.url);
     }
@@ -470,5 +495,6 @@ export class ImageUrlCache {
     }
     this.entries.clear();
     this.inflight.clear();
+    this.inflightWaiters.clear();
   }
 }

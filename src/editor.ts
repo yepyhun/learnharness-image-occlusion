@@ -9,6 +9,7 @@ import {
   MIN_RECT_DIM,
   normalizeMaskGroups,
   pointInMask,
+  reconcileMasks,
   resolveCardMode,
   shoelaceArea,
   validateMasks,
@@ -962,22 +963,23 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
         const recFieldsList = el("div", "io-rec-fields-list");
         let recFieldsRenderScope: AbortController | null = null;
 
-        const recNoteField = el("label", "io-field");
-        const recNoteInput = el("textarea", "io-input io-textarea");
-        recNoteInput.rows = 3;
-        recNoteInput.maxLength = MAX_NOTE_TEXT_LEN;
-        recNoteInput.placeholder = "Általános jegyzet / vizsgatipp (opcionális, ha legalább 1 szempont kitöltött)";
-        recNoteInput.value = cardNoteText;
-        recNoteInput.addEventListener(
+        recognitionBox.append(recHeadingRow, recFieldsList);
+
+        const cardNoteField = el("label", "io-field");
+        const cardNoteInput = el("textarea", "io-input io-textarea");
+        cardNoteInput.rows = 3;
+        cardNoteInput.maxLength = MAX_NOTE_TEXT_LEN;
+        cardNoteInput.placeholder = "Általános jegyzet / vizsgatipp (válasz felfedésekor jelenik meg)";
+        cardNoteInput.value = cardNoteText;
+        cardNoteInput.addEventListener(
           "input",
           () => {
-            cardNoteText = recNoteInput.value.slice(0, MAX_NOTE_TEXT_LEN);
+            cardNoteText = cardNoteInput.value.slice(0, MAX_NOTE_TEXT_LEN);
             updateControls();
           },
           { signal },
         );
-        recNoteField.append(el("span", "io-label", "Jegyzet"), recNoteInput);
-        recognitionBox.append(recHeadingRow, recFieldsList, recNoteField);
+        cardNoteField.append(el("span", "io-label", "Kártya jegyzete"), cardNoteInput);
 
         function renderRecognitionFields(): void {
           recFieldsRenderScope?.abort();
@@ -1063,6 +1065,7 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
           recognitionBox,
           aiBox,
           maskBox,
+          cardNoteField,
           statusBar,
         );
         body.append(stageCol, sidebar);
@@ -1323,7 +1326,8 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
             }
 
             pushHistory();
-            masks = cloneMasks(res.masks);
+            const baseline = masks.length > 0 ? masks : (existingNote?.masks ?? []);
+            masks = baseline.length > 0 ? reconcileMasks(baseline, res.masks) : cloneMasks(res.masks);
             selectedIds.clear();
             if (!titleInput.value.trim() && res.title) {
               titleInput.value = res.title;
@@ -1977,6 +1981,10 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
                 cardMode === "recognition"
                   ? validateRecognitionContent(recognitionFields, cardNoteText)
                   : null;
+              const validNote =
+                cardMode === "recognition"
+                  ? validRec
+                  : validateRecognitionContent(undefined, cardNoteText, { allowEmpty: true });
 
               saving = true;
               updateControls();
@@ -2003,7 +2011,9 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
                       recognitionFields: validRec.recognitionFields,
                       ...(validRec.note !== undefined ? { note: validRec.note } : {}),
                     }
-                  : {}),
+                  : {
+                      note: validNote?.note ?? "",
+                    }),
                 ...(uploadedImage
                   ? {
                       image: {
