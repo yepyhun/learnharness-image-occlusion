@@ -5,7 +5,7 @@ import { deleteImageFile, withRetrySync } from "./image-store.ts";
 import type { AiSettings, FsrsSettings, OcclusionProposal, StoreState } from "./types.ts";
 
 export const DEFAULT_SETTINGS: FsrsSettings = Object.freeze({
-  retention: 0.9,
+  retention: 0.87,
   learningSteps: [1, 10],
   relearningSteps: [10],
   dayStart: 4,

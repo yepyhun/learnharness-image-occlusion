@@ -2,8 +2,8 @@
 
 **AI-assisted SVG image occlusion and zero-mask recognition flashcards for LearnHarness — powered by FSRS-6 spaced repetition, spatial mask reconciliation, batch image/PDF import, and Stable-GUID Anki ZIP export with zero runtime dependencies.**
 
-[![Version](https://img.shields.io/badge/version-v2.2.2-blue)](./manifest.json)
-[![Tests](https://img.shields.io/badge/tests-66%20passing-brightgreen)](#development--testing)
+[![Version](https://img.shields.io/badge/version-v2.2.3-blue)](./manifest.json)
+[![Tests](https://img.shields.io/badge/tests-69%20passing-brightgreen)](#development--testing)
 [![Runtime Dependencies](https://img.shields.io/badge/runtime%20deps-0-success)](#engineering-guarantees)
 [![LearnHarness](https://img.shields.io/badge/LearnHarness-v0.7.0%2B%20(API%20v1)-purple)](./manifest.json)
 [![License: MPL-2.0](https://img.shields.io/badge/license-MPL--2.0-orange)](./LICENSE)
@@ -53,7 +53,7 @@ flowchart LR
 
 ---
 
-## Feature Deep Dive (`v2.2.2`)
+## Feature Deep Dive (`v2.2.3`)
 
 ### Vision AI Auto-Occlusion & Chat Preview Card
 - Registers the `propose_image_occlusion` tool for `teacher` and `practice` agents, resolving `show_image` outputs, visual subagent PDF crops, and `Ctrl+V` chat images chronologically without arbitrary local file reads.
@@ -66,7 +66,7 @@ flowchart LR
 - Renders active and inactive occlusion shapes with **100% opaque fills** (`opacity: 1`, `fill-opacity: 1`) so underlying labels never bleed through during recall.
 
 ### FSRS-6 Spaced Repetition, Learning Steps & Due-Timer Refresh
-- Built-in **FSRS-6** engine (derived from `ts-fsrs@5.2.3`, MIT) with configurable desired retention (default `0.90`), study-day rollover (`dayStart`, default `4`), and configurable learning (`[1, 10]` min) and relearning (`[10]` min) step sequences.
+- Built-in **FSRS-6** engine (derived from `ts-fsrs@5.2.3`, MIT) with configurable desired retention (default `0.87`), study-day rollover (`dayStart`, default `4`), and configurable learning (`[1, 10]` min) and relearning (`[10]` min) step sequences.
 - Advances learning and relearning steps faithfully without skipping intermediate steps, displaying live interval previews for all 4 grades (`1`-`4`).
 - Tracks `nextDueAt` across decks and arms precision refresh timers (`computeDueTimerDelayMs`) so cards automatically surface the moment a short-term learning step elapses.
 - Keyboard-driven review (`Space` to reveal, `1`-`4` to rate, `T` to toggle all masks, smooth zoom/pan) plus a zero-mutation **Practice Mode** for extra drilling without altering FSRS-6 schedules.
@@ -110,8 +110,8 @@ npm run build
 npm test
 ```
 
-- **Standalone suite (`npm test`):** Runs **64 passing** tests across 27 suites (`0` failed, `2` host-integration smoke tests skipped without a local host checkout).
-- **Full suite with host smoke tests (`66 passing`):** Set `LEARNHARNESS_HOST_ROOT` to your local LearnHarness checkout before running `npm test` to execute the 2 additional manifest-validation and local-install smoke tests in `tests/manifest-build.test.ts`.
+- **Standalone suite (`npm test`):** Runs **67 passing** tests across 28 suites (`0` failed, `2` host-integration smoke tests skipped without a local host checkout).
+- **Full suite with host smoke tests (`69 passing`):** Set `LEARNHARNESS_HOST_ROOT` to your local LearnHarness checkout before running `npm test` to execute the 2 additional manifest-validation and local-install smoke tests in `tests/manifest-build.test.ts`.
 
 ---
 

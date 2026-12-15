@@ -64,7 +64,7 @@ function reviewDue(now: number, days: number, dayStart: number): number {
 }
 
 function settingsFor(settings: Partial<FsrsSettings> = {}): NormalizedSchedulerOptions {
-  const retention = settings.retention ?? 0.9;
+  const retention = settings.retention ?? 0.87;
   if (!Number.isFinite(retention) || retention <= 0 || retention > 1) {
     throw new RangeError("retention must be in (0, 1]");
   }

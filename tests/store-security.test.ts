@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { decodeAndValidateBase64Image, writeImageAtomic, MAX_BASE64_LENGTH } from "../src/image-store.ts";
-import { JsonStore } from "../src/store.ts";
+import { createEmptyStore, DEFAULT_SETTINGS, JsonStore } from "../src/store.ts";
 import { createBackendService } from "../src/backend.ts";
 import type { OcclusionMask } from "../src/types.ts";
 
@@ -320,6 +320,57 @@ describe("EARS-06: rate-card idempotency, mandatory ticketId, server clock, inte
       assert.equal(validSettings.settings.retention, 0.88);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("P2.2: Default FSRS retention (0.87) & persisted store preservation", () => {
+  it("defaults brand-new stores and backend state to retention 0.87", async () => {
+    assert.equal(DEFAULT_SETTINGS.retention, 0.87);
+    const empty = createEmptyStore();
+    assert.equal(empty.settings.retention, 0.87);
+
+    const dir = mkTmpDir();
+    try {
+      const store = new JsonStore(dir);
+      assert.equal(store.getState().settings.retention, 0.87);
+
+      const svc = createBackendService(dir, { store });
+      const snapshot = await svc.getState();
+      assert.equal(snapshot.settings.retention, 0.87);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves existing persisted store.json retention (0.9 and 0.93) verbatim across loads and unrelated writes", async () => {
+    for (const savedRetention of [0.9, 0.93]) {
+      const dir = mkTmpDir();
+      try {
+        const persisted = createEmptyStore();
+        persisted.revision = 3;
+        persisted.settings.retention = savedRetention;
+        const storePath = path.join(dir, "store.json");
+        fs.writeFileSync(storePath, JSON.stringify(persisted, null, 2) + "\n", "utf8");
+
+        const reloadedStore = new JsonStore(dir);
+        assert.equal(reloadedStore.getState().settings.retention, savedRetention);
+
+        const svc = createBackendService(dir, { store: reloadedStore });
+        const initialSnapshot = await svc.getState();
+        assert.equal(initialSnapshot.settings.retention, savedRetention);
+
+        // Unrelated mutation must never silently overwrite saved retention
+        const afterSettingsPatch = await svc.saveSettings({ dayStart: 5 });
+        assert.equal(afterSettingsPatch.settings.retention, savedRetention);
+        assert.equal(afterSettingsPatch.settings.dayStart, 5);
+
+        const rawAfter = JSON.parse(fs.readFileSync(storePath, "utf8")) as { settings: { retention: number } };
+        assert.equal(rawAfter.settings.retention, savedRetention);
+        assert.equal(new JsonStore(dir).getState().settings.retention, savedRetention);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
     }
   });
 });

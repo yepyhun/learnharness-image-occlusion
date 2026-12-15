@@ -953,11 +953,11 @@ describe("W4 + B3 Studio Gallery: IntersectionObserver lazy pin/release, fast-sc
   });
 });
 
-describe("EARS-GATE: Version 2.2.2 consistency", () => {
-  it("reports 2.2.2 in manifest.json and package.json", () => {
+describe("EARS-GATE: Version 2.2.3 consistency", () => {
+  it("reports 2.2.3 in manifest.json and package.json", () => {
     const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, "manifest.json"), "utf8"));
     const pkg = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, "package.json"), "utf8"));
-    assert.equal(manifest.version, "2.2.2");
-    assert.equal(pkg.version, "2.2.2");
+    assert.equal(manifest.version, "2.2.3");
+    assert.equal(pkg.version, "2.2.3");
   });
 });

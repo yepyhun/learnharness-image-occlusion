@@ -245,4 +245,22 @@ describe("EARS-01: FSRS-6 scheduler & daily new-card limit", () => {
     // Future nextDueAt ignores staleRetries and uses normal clamped delta
     assert.equal(computeDueTimerDelayMs(now + 5_000, now, { staleRetries: 4 }), 5_250);
   });
+
+  it("P2.2: defaults omitted retention in scheduler settings to 0.87", () => {
+    const t0 = Date.UTC(2026, 4, 10, 10, 0, 0);
+    const s0 = createSchedule(t0);
+    const s1 = rate(s0, 3, t0, {});
+    const s2 = rate(s1, 3, s1.due, {});
+
+    const reviewTime = s2.due + 60_000;
+    const withDefault = rate(s2, 3, reviewTime);
+    const withExplicit087 = rate(s2, 3, reviewTime, { retention: 0.87 });
+    const withExplicit090 = rate(s2, 3, reviewTime, { retention: 0.9 });
+
+    assert.deepEqual(withDefault, withExplicit087);
+    assert.ok(
+      withDefault.scheduled_days > withExplicit090.scheduled_days,
+      `Expected 0.87 retention interval (${withDefault.scheduled_days}d) > 0.90 interval (${withExplicit090.scheduled_days}d)`,
+    );
+  });
 });
