@@ -341,6 +341,47 @@ describe("EARS-02: Coordinate conversion, IoU deduplication & single structured 
     assert.ok(Math.abs(masksUnit[0]!.h - 0.15) < 1e-6);
   });
 
+  it("uses a single image task on each managed Antigravity request and preserves ordinary retries", async () => {
+    for (const [provider, available] of [["antigravity", true], ["antigravity", false], ["openai-codex", true]] as const) {
+      const managed = available && provider === "antigravity";
+      const requests: PluginInferenceRequest[] = [];
+      const respond: PluginInference["complete"] = async (request) => {
+        requests.push(request);
+        return makeAssistantMessage(requests.length === 1
+          ? "malformed output"
+          : '{"title":"Figure","masks":[{"box_2d":[100,200,300,500],"label":"A"}]}'
+        ) as Awaited<ReturnType<PluginInference["complete"]>>;
+      };
+      const inference = {
+        catalog: async () => makeCatalog(),
+        stream: async function* () { throw new Error("unexpected stream"); },
+        complete: managed ? async () => assert.fail("unexpected raw Antigravity call") : respond,
+        ...(available && { managedComplete: managed ? respond : async () => assert.fail("wrong managed provider") }),
+      };
+      const result = await detectOcclusionMasks({
+        inference,
+        aiSettings: { visionModel: provider === "antigravity" ? null : { provider, id: "gpt-5-mini" }, autoDetectOnPaste: true },
+        imageBase64: PNG_BASE64, imageMime: "image/png", imageWidth: 800, imageHeight: 600,
+        focus: "labels only",
+      });
+      assert.equal(result.title, "Figure");
+      assert.deepEqual(requests.map(request => request.context.messages.length), [1, managed ? 1 : 3]);
+      const retry = requests[1]!;
+      assert.equal(retry.signal, requests[0]!.signal);
+      assert.equal(retry.purpose, "user");
+      if (managed) {
+        const [message] = retry.context.messages;
+        assert.ok(message?.role === "user" && Array.isArray(message.content));
+        assert.deepEqual(message.content.filter((part: { type: string }) => part.type === "image"), [{ type: "image", data: PNG_BASE64, mimeType: "image/png" }]);
+        assert.match(JSON.stringify(message), /labels only/);
+        assert.match(JSON.stringify(message.content.at(-1)), /KIZ\u00c1R\u00d3LAG.*JSON/);
+        assert.doesNotMatch(JSON.stringify(message), /malformed output/);
+      } else {
+        assert.deepEqual(retry.context.messages.map((message: { role: string }) => message.role), ["user", "assistant", "user"]);
+      }
+    }
+  });
+
   it("retries exactly once on malformed JSON from a successful stopReason='stop' response and succeeds on retry", async () => {
     const catalog = makeCatalog();
     let callCount = 0;

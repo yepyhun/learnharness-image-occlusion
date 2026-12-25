@@ -44,7 +44,7 @@ export interface ResolvedVisionModel {
 }
 
 export interface DetectOcclusionParams {
-  inference: PluginInference;
+  inference: PluginInference & { managedComplete?: PluginInference["complete"] };
   aiSettings: AiSettings;
   imageBase64: string;
   imageMime: ImageMime;
@@ -542,6 +542,10 @@ export async function detectOcclusionMasks(
     timestamp: startedAt,
   };
 
+  const managedComplete = resolved.model.provider === "antigravity"
+    ? params.inference.managedComplete?.bind(params.inference)
+    : undefined;
+
   const runOnce = async (
     messages: PluginInferenceRequest["context"]["messages"],
   ): Promise<InferenceAssistantMessage> => {
@@ -557,7 +561,7 @@ export async function detectOcclusionMasks(
       },
       signal: combinedSignal,
     };
-    const msg = await params.inference.complete(request);
+    const msg = managedComplete ? await managedComplete(request) : await params.inference.complete(request);
     if (msg.stopReason === "aborted") {
       throw new Error("A Vision képelemzés megszakítva.");
     }
@@ -596,7 +600,10 @@ export async function detectOcclusionMasks(
         timestamp: clock(),
       };
 
-      const retryMsg = await runOnce([baseUserMessage, firstMsg, retryPrompt]);
+      // Managed ACP requests are standalone tasks with one user message.
+      const retryMsg = await runOnce(managedComplete
+        ? [{ ...retryPrompt, content: [...baseUserMessage.content, ...retryPrompt.content] }]
+        : [baseUserMessage, firstMsg, retryPrompt]);
       const retryText = extractAssistantText(retryMsg);
       const parsed = parseVisionResponse(retryText, params.titleHint, params.modeHint);
       return {
