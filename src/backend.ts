@@ -674,12 +674,12 @@ export function createBackendService(dataDir: string, options: BackendServiceOpt
         const imageWidth = writtenImage
           ? meta.imageWidth
           : prevNote
-            ? meta.imageWidth
+            ? prevNote.imageWidth
             : draftProposal!.imageWidth;
         const imageHeight = writtenImage
           ? meta.imageHeight
           : prevNote
-            ? meta.imageHeight
+            ? prevNote.imageHeight
             : draftProposal!.imageHeight;
 
         const effectiveExternalKey = externalKey ?? prevNote?.externalKey;

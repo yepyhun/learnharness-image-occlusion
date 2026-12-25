@@ -255,7 +255,8 @@ export function openBatchImageImportDialog(
         container.append(root);
 
         let running = false;
-        const runtimeErrors: BatchDropValidationError[] = [...validationErrors];
+        const dialogBatchId = `batch-${crypto.randomUUID()}`;
+        let persistedDeckId: string | undefined;
 
         btnCancel.addEventListener(
           "click",
@@ -273,6 +274,8 @@ export function openBatchImageImportDialog(
             running = true;
             btnImport.disabled = true;
             errorEl.textContent = "";
+            const runtimeErrors: BatchDropValidationError[] = [...validationErrors];
+            renderErrorList(errListBox, runtimeErrors);
 
             try {
               const chosenCardMode = cardModeSelect.value as CardMode;
@@ -291,6 +294,7 @@ export function openBatchImageImportDialog(
                   preparedItems.push({
                     decodedBytes: estimateBase64Bytes(prep.base64),
                     item: {
+                      externalKey: `${dialogBatchId}:${i}`,
                       title: cleanTitle,
                       mimeType: prep.mime,
                       dataBase64: prep.base64,
@@ -311,9 +315,11 @@ export function openBatchImageImportDialog(
               }
 
               const chunks = partitionBatchItems(preparedItems, 10, 12 * 1024 * 1024);
-              let resolvedDeckId = deckSel.select.value !== "__create_new__" ? deckSel.select.value : undefined;
+              let resolvedDeckId =
+                persistedDeckId ??
+                (deckSel.select.value !== "__create_new__" ? deckSel.select.value : undefined);
               const deckName =
-                deckSel.select.value === "__create_new__"
+                !resolvedDeckId && deckSel.select.value === "__create_new__"
                   ? deckSel.newDeckInput?.value.trim() || "Általános"
                   : undefined;
 
@@ -330,6 +336,14 @@ export function openBatchImageImportDialog(
                   items: chunk.map((entry) => entry.item),
                 });
                 resolvedDeckId = res.deckId;
+                if (deckSel.select.value === "__create_new__" && res.deckId) {
+                  persistedDeckId = res.deckId;
+                  const opt = el("option", undefined, deckName ?? "Általános");
+                  opt.value = res.deckId;
+                  deckSel.select.replaceChildren(opt);
+                  deckSel.select.value = res.deckId;
+                  if (deckSel.newDeckInput) deckSel.newDeckInput.hidden = true;
+                }
                 totalCreated += res.createdCount;
                 totalSkipped += res.skippedCount;
               }
@@ -484,6 +498,8 @@ export function openPdfImportDialog(
         let pdfPageCount = 0;
         let pdfTitle = file.name.replace(/\.pdf$/i, "").trim() || "PDF ábra";
         let busy = false;
+        const dialogBatchId = `pdf-${crypto.randomUUID()}`;
+        let persistedDeckId: string | undefined;
 
         void pdfApi
           .pdfInfo(file, { signal: workCtrl.signal })
@@ -533,6 +549,7 @@ export function openPdfImportDialog(
               const chosenCardMode = cardModeSelect.value as CardMode;
               const preparedItems: Array<{ item: ImportBatchItemInput; decodedBytes: number }> = [];
               const runtimeErrors: BatchDropValidationError[] = [...initialErrors];
+              renderErrorList(errListBox, runtimeErrors);
 
               for (let i = 0; i < pages.length; i++) {
                 if (signal.aborted || workCtrl.signal.aborted) return;
@@ -553,6 +570,7 @@ export function openPdfImportDialog(
                   preparedItems.push({
                     decodedBytes: estimateBase64Bytes(prep.base64),
                     item: {
+                      externalKey: `${dialogBatchId}:${pageNum}`,
                       title: `${pdfTitle} — ${rendered.page}. oldal`.slice(0, 200),
                       mimeType: prep.mime,
                       dataBase64: prep.base64,
@@ -573,9 +591,11 @@ export function openPdfImportDialog(
               }
 
               const chunks = partitionBatchItems(preparedItems, 10, 12 * 1024 * 1024);
-              let resolvedDeckId = deckSel.select.value !== "__create_new__" ? deckSel.select.value : undefined;
+              let resolvedDeckId =
+                persistedDeckId ??
+                (deckSel.select.value !== "__create_new__" ? deckSel.select.value : undefined);
               const deckName =
-                deckSel.select.value === "__create_new__"
+                !resolvedDeckId && deckSel.select.value === "__create_new__"
                   ? deckSel.newDeckInput?.value.trim() || "Általános"
                   : undefined;
 
@@ -590,6 +610,14 @@ export function openPdfImportDialog(
                   items: chunk.map((entry) => entry.item),
                 });
                 resolvedDeckId = res.deckId;
+                if (deckSel.select.value === "__create_new__" && res.deckId) {
+                  persistedDeckId = res.deckId;
+                  const opt = el("option", undefined, deckName ?? "Általános");
+                  opt.value = res.deckId;
+                  deckSel.select.replaceChildren(opt);
+                  deckSel.select.value = res.deckId;
+                  if (deckSel.newDeckInput) deckSel.newDeckInput.hidden = true;
+                }
                 totalCreated += res.createdCount;
               }
 
@@ -698,6 +726,7 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
 
         let uploadedImage: PreparedImage | null = null;
         let acquiredExisting: AcquiredImageUrl | null = null;
+        let imageLoadGen = 0;
         let imageWidth = existingNote?.imageWidth ?? activeProposal?.imageWidth ?? 0;
         let imageHeight = existingNote?.imageHeight ?? activeProposal?.imageHeight ?? 0;
         let hasImage = Boolean(existingNote || activeProposal);
@@ -712,6 +741,7 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
           | { kind: "resize"; maskId: string; handle: ResizeHandle; origRect: RectMask; moved: boolean }
           | { kind: "vertex"; maskId: string; vertexIndex: number; origPoly: PolygonMask; moved: boolean };
         let dragOp: DragOp | null = null;
+        let activePointerId: number | null = null;
 
         // Header (padding-right: 48px for host top-right X button)
         const header = el("header", "io-surface-header");
@@ -1072,13 +1102,31 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
         root.append(header, body);
         container.append(root);
 
+        function cancelDrag(): void {
+          dragOp = null;
+          draftRect = null;
+          if (activePointerId !== null) {
+            try {
+              if (
+                typeof stage.svg.hasPointerCapture === "function" &&
+                stage.svg.hasPointerCapture(activePointerId)
+              ) {
+                stage.svg.releasePointerCapture(activePointerId);
+              }
+            } catch {
+              // Ignore if pointer capture is already released
+            }
+            activePointerId = null;
+          }
+        }
+
         function setCardMode(nextMode: CardMode): void {
           if (cardMode === nextMode) return;
+          cancelDrag();
           cardMode = nextMode;
           if (cardMode === "recognition") {
             cancelActiveAiDetect();
             draftPolygon = [];
-            draftRect = null;
             selectedIds.clear();
             if (recognitionFields.length === 0) {
               recognitionFields = DEFAULT_RECOGNITION_LABELS.map((label) => ({ label, value: "" }));
@@ -1110,6 +1158,7 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
         function undo(): void {
           const prev = undoStack.pop();
           if (!prev) return;
+          cancelDrag();
           redoStack.push(cloneMasks(masks));
           masks = prev;
           selectedIds = new Set([...selectedIds].filter((id) => masks.some((m) => m.id === id)));
@@ -1120,6 +1169,7 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
         function redo(): void {
           const next = redoStack.pop();
           if (!next) return;
+          cancelDrag();
           undoStack.push(cloneMasks(masks));
           masks = next;
           selectedIds = new Set([...selectedIds].filter((id) => masks.some((m) => m.id === id)));
@@ -1128,6 +1178,7 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
         }
 
         function setTool(nextTool: EditorTool): void {
+          cancelDrag();
           tool = nextTool;
           if (tool !== "polygon") {
             draftPolygon = [];
@@ -1145,6 +1196,7 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
             showError("Csoportosításhoz jelölj ki legalább 2 maszkot (Shift+kattintás).");
             return;
           }
+          cancelDrag();
           pushHistory();
           const gid = `g-${crypto.randomUUID().slice(0, 8)}`;
           masks = normalizeMaskGroups(
@@ -1157,6 +1209,7 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
         function ungroupSelected(): void {
           const hasGrouped = masks.some((m) => selectedIds.has(m.id) && m.groupId !== null);
           if (!hasGrouped) return;
+          cancelDrag();
           pushHistory();
           masks = normalizeMaskGroups(
             masks.map((m) => (selectedIds.has(m.id) ? { ...m, groupId: null } : m)),
@@ -1167,6 +1220,7 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
 
         function deleteSelected(): void {
           if (selectedIds.size === 0) return;
+          cancelDrag();
           pushHistory();
           masks = normalizeMaskGroups(masks.filter((m) => !selectedIds.has(m.id)));
           selectedIds.clear();
@@ -1325,6 +1379,7 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
               return;
             }
 
+            cancelDrag();
             pushHistory();
             const baseline = masks.length > 0 ? masks : (existingNote?.masks ?? []);
             masks = baseline.length > 0 ? reconcileMasks(baseline, res.masks) : cloneMasks(res.masks);
@@ -1493,14 +1548,17 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
 
         // Image loading
         async function loadFile(file: Blob, fallbackName?: string): Promise<void> {
+          const loadGen = ++imageLoadGen;
           try {
             showError("");
             cancelActiveAiDetect();
             const prepared = await prepareImageForUpload(file);
-            if (signal.aborted) {
+            if (signal.aborted || loadGen !== imageLoadGen) {
               URL.revokeObjectURL(prepared.previewUrl);
               return;
             }
+            cancelActiveAiDetect();
+            cancelDrag();
             if (uploadedImage) {
               URL.revokeObjectURL(uploadedImage.previewUrl);
             }
@@ -1528,6 +1586,7 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
               void runAiDetect({ auto: true });
             }
           } catch (cause) {
+            if (signal.aborted || loadGen !== imageLoadGen) return;
             showError(cause instanceof Error ? cause.message : String(cause));
           }
         }
@@ -1661,6 +1720,7 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
             if (tool === "rect") {
               event.preventDefault();
               draftRect = { start: pt, current: pt };
+              activePointerId = event.pointerId;
               stage.svg.setPointerCapture(event.pointerId);
               renderOverlay();
               return;
@@ -1693,6 +1753,7 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
                 const m = masks.find((item) => item.id === handleMaskId);
                 if (m?.kind === "rect") {
                   dragOp = { kind: "resize", maskId: m.id, handle: resizeHandle, origRect: { ...m }, moved: false };
+                  activePointerId = event.pointerId;
                   stage.svg.setPointerCapture(event.pointerId);
                   return;
                 }
@@ -1711,6 +1772,7 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
                     origPoly: { ...m, points: m.points.map((p) => ({ ...p })) },
                     moved: false,
                   };
+                  activePointerId = event.pointerId;
                   stage.svg.setPointerCapture(event.pointerId);
                   return;
                 }
@@ -1733,6 +1795,7 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
                   selectedIds = new Set([hit.id]);
                 }
                 dragOp = { kind: "move", startPt: pt, originMasks: cloneMasks(masks), moved: false };
+                activePointerId = event.pointerId;
                 stage.svg.setPointerCapture(event.pointerId);
               } else {
                 selectedIds.clear();
@@ -1746,7 +1809,7 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
         stage.svg.addEventListener(
           "pointermove",
           (event) => {
-            if (!hasImage) return;
+            if (!hasImage || cardMode === "recognition") return;
             const pt = stage.clientToNormalized(event.clientX, event.clientY);
 
             if (tool === "polygon" && draftPolygon.length > 0) {
@@ -1856,17 +1919,19 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
               selectedIds = new Set([id]);
               showError("");
             }
-            if (stage.svg.hasPointerCapture(event.pointerId)) {
+            if (stage.svg.hasPointerCapture?.(event.pointerId)) {
               stage.svg.releasePointerCapture(event.pointerId);
             }
+            activePointerId = null;
             renderAll();
             return;
           }
           if (dragOp) {
             dragOp = null;
-            if (stage.svg.hasPointerCapture(event.pointerId)) {
+            if (stage.svg.hasPointerCapture?.(event.pointerId)) {
               stage.svg.releasePointerCapture(event.pointerId);
             }
+            activePointerId = null;
           }
         };
 
@@ -1898,16 +1963,17 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
               renderAll();
               return;
             }
-            if (draftRect) {
+            if (draftRect || dragOp) {
               event.preventDefault();
               event.stopPropagation();
-              draftRect = null;
-              renderOverlay();
+              cancelDrag();
+              renderAll();
               return;
             }
             if (selectedIds.size > 0 && !isEditableTarget(event.target)) {
               event.preventDefault();
               event.stopPropagation();
+              cancelDrag();
               selectedIds.clear();
               renderAll();
               return;
@@ -1996,6 +2062,13 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
                 const created = createdDeckState.decks[createdDeckState.decks.length - 1];
                 if (!created) throw new Error("A pakli létrehozása sikertelen.");
                 deckId = created.id;
+                const createdOpt = el("option", undefined, created.name);
+                createdOpt.value = created.id;
+                deckSelect.replaceChildren(createdOpt);
+                deckSelect.value = created.id;
+                if (newDeckNameInput) {
+                  newDeckNameInput.hidden = true;
+                }
               }
 
               const payload: SaveNoteInput = {
@@ -2042,18 +2115,23 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
         // Async load of existing note or proposal image AFTER openSurface mounted synchronously
         const initialImageOwner = existingNote ?? activeProposal;
         if (initialImageOwner) {
+          const loadGen = ++imageLoadGen;
           void imageCache
             .acquireImageUrl(initialImageOwner.imageId)
             .then((acquired) => {
-              if (signal.aborted) {
+              if (signal.aborted || loadGen !== imageLoadGen) {
                 acquired.release();
                 return;
+              }
+              if (acquiredExisting) {
+                acquiredExisting.release();
               }
               acquiredExisting = acquired;
               stage.setImage(acquired.url, initialImageOwner.imageWidth, initialImageOwner.imageHeight);
               renderAll();
             })
             .catch((cause) => {
+              if (signal.aborted || loadGen !== imageLoadGen) return;
               showError(cause instanceof Error ? cause.message : String(cause));
             });
         } else if (initialFile) {
@@ -2066,6 +2144,8 @@ export function openEditorSurface(options: OpenEditorOptions): PluginWidgetHandl
         renderAll();
 
         return () => {
+          imageLoadGen += 1;
+          cancelDrag();
           recFieldsRenderScope?.abort();
           cancelActiveAiDetect();
           aiDetectBtnHandle.dispose();

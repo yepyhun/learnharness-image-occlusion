@@ -426,11 +426,11 @@ export function createProposalToolRenderer(deps: ProposalToolRendererDeps): Plug
       }
 
       async function loadProposal(): Promise<void> {
-        if (signal.aborted) return;
+        if (signal.aborted || busy) return;
         const gen = ++loadGen;
         try {
           const data = await ctx.call<GetProposalResult>("get-proposal", { proposalId });
-          if (signal.aborted || gen !== loadGen) return;
+          if (signal.aborted || gen !== loadGen || busy) return;
           currentData = data;
           cardError = "";
           if (data.proposal.suggestedDeckName && !newDeckNameDraft) {
@@ -439,7 +439,7 @@ export function createProposalToolRenderer(deps: ProposalToolRendererDeps): Plug
           renderCard();
           void ensureImage(data.proposal);
         } catch (cause) {
-          if (signal.aborted || gen !== loadGen) return;
+          if (signal.aborted || gen !== loadGen || busy) return;
           currentData = null;
           cardError = errorMessage(cause);
           renderCard();
@@ -448,6 +448,7 @@ export function createProposalToolRenderer(deps: ProposalToolRendererDeps): Plug
 
       async function handleCommit(): Promise<void> {
         if (busy || signal.aborted || !currentData) return;
+        loadGen += 1;
         busy = true;
         cardError = "";
         renderCard();
@@ -471,13 +472,20 @@ export function createProposalToolRenderer(deps: ProposalToolRendererDeps): Plug
         } catch (cause) {
           cardError = errorMessage(cause);
         } finally {
+          loadGen += 1;
           busy = false;
-          if (!signal.aborted) renderCard();
+          if (!signal.aborted) {
+            renderCard();
+            if (currentData && currentData.proposal.status !== "dismissed") {
+              void ensureImage(currentData.proposal);
+            }
+          }
         }
       }
 
       async function handleRegenerate(): Promise<void> {
         if (busy || signal.aborted) return;
+        loadGen += 1;
         busy = true;
         cardError = "";
         renderCard();
@@ -490,13 +498,20 @@ export function createProposalToolRenderer(deps: ProposalToolRendererDeps): Plug
         } catch (cause) {
           cardError = errorMessage(cause);
         } finally {
+          loadGen += 1;
           busy = false;
-          if (!signal.aborted) renderCard();
+          if (!signal.aborted) {
+            renderCard();
+            if (currentData && currentData.proposal.status !== "dismissed") {
+              void ensureImage(currentData.proposal);
+            }
+          }
         }
       }
 
       async function handleDismiss(): Promise<void> {
         if (busy || signal.aborted) return;
+        loadGen += 1;
         busy = true;
         cardError = "";
         renderCard();
@@ -509,8 +524,11 @@ export function createProposalToolRenderer(deps: ProposalToolRendererDeps): Plug
         } catch (cause) {
           cardError = errorMessage(cause);
         } finally {
+          loadGen += 1;
           busy = false;
-          if (!signal.aborted) renderCard();
+          if (!signal.aborted) {
+            renderCard();
+          }
         }
       }
 

@@ -95,6 +95,7 @@ function parseStepsInput(text: string): number[] {
 export function activate(ctx: PluginFrontendContext): () => void {
   const imageCache = new ImageUrlCache(ctx, 60);
   let snapshot: StateSnapshot | null = null;
+  let snapshotDirty = false;
   let refreshing: Promise<void> | null = null;
   let refreshAgain = false;
   let dueRefreshTimer: number | null = null;
@@ -114,26 +115,47 @@ export function activate(ctx: PluginFrontendContext): () => void {
     staleDueRetries = 0;
   };
 
-  const observers = new Set<(state: StateSnapshot | null, err?: string) => void>();
+  const observers = new Set<(state: StateSnapshot | null, err?: string, isFresh?: boolean) => void>();
   const registrations: Array<() => void> = [];
   let pendingStudioIntent: StudioIntent | null = null;
   let studioIntentConsumer: ((intent: StudioIntent, state: StateSnapshot) => void) | null = null;
 
+  const intentMissingFromState = (intent: StudioIntent, state: StateSnapshot): boolean => {
+    if (intent.kind === "edit-note" || intent.kind === "review-note") {
+      return !state.notes.some((n) => n.id === intent.noteId);
+    }
+    return false;
+  };
+
   const openStudioWithIntent = (intent: StudioIntent) => {
     if (ctx.signal.aborted) return;
     pendingStudioIntent = intent;
-    if (studioIntentConsumer && snapshot) {
-      const nextIntent = pendingStudioIntent;
-      pendingStudioIntent = null;
-      studioIntentConsumer(nextIntent, snapshot);
+    if (studioIntentConsumer) {
+      if (snapshot && !snapshotDirty && !intentMissingFromState(intent, snapshot)) {
+        const nextIntent = pendingStudioIntent;
+        pendingStudioIntent = null;
+        studioIntentConsumer(nextIntent, snapshot);
+      } else {
+        void refresh();
+      }
       return;
     }
     ctx.app.openView("studio");
   };
 
-  const publish = (next: StateSnapshot | null) => {
+  const publish = (next: StateSnapshot | null, opts?: { fromRefresh?: boolean }) => {
     if (!next || ctx.signal.aborted) return;
-    if (snapshot && next.revision < snapshot.revision) return;
+    const isFresh = Boolean(opts?.fromRefresh && !refreshAgain);
+    if (snapshot && next.revision < snapshot.revision) {
+      if (isFresh) {
+        snapshotDirty = false;
+        for (const fn of observers) fn(snapshot, undefined, true);
+      }
+      return;
+    }
+    if (isFresh) {
+      snapshotDirty = false;
+    }
     const prevTotalDue = snapshot?.stats.totalDue ?? 0;
     snapshot = next;
     if (observers.size > 0) {
@@ -155,12 +177,12 @@ export function activate(ctx: PluginFrontendContext): () => void {
         }, delay);
       }
     }
-    for (const fn of observers) fn(next);
+    for (const fn of observers) fn(next, undefined, isFresh);
   };
 
   const reportError = (err: unknown) => {
     const msg = errorMessage(err);
-    for (const fn of observers) fn(null, msg);
+    for (const fn of observers) fn(null, msg, false);
   };
 
   const refresh = (): Promise<void> => {
@@ -174,7 +196,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
         refreshAgain = false;
         try {
           const state = await ctx.call<StateSnapshot>("get-state");
-          if (observers.size && !ctx.signal.aborted) publish(state);
+          if (observers.size && !ctx.signal.aborted) publish(state, { fromRefresh: true });
         } catch (err) {
           if (observers.size && !ctx.signal.aborted) reportError(err);
         }
@@ -185,7 +207,10 @@ export function activate(ctx: PluginFrontendContext): () => void {
     return refreshing;
   };
 
-  const observe = (fn: (state: StateSnapshot | null, err?: string) => void, signal: AbortSignal) => {
+  const observe = (
+    fn: (state: StateSnapshot | null, err?: string, isFresh?: boolean) => void,
+    signal: AbortSignal,
+  ) => {
     observers.add(fn);
     signal.addEventListener(
       "abort",
@@ -195,7 +220,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
       },
       { once: true },
     );
-    if (snapshot) fn(snapshot);
+    if (snapshot) fn(snapshot, undefined, false);
     void refresh();
   };
 
@@ -434,6 +459,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
     let selectedDeckId: string | null = null;
     let searchQuery = "";
     let activeSurface: PluginWidgetHandle<unknown> | null = null;
+    let surfaceOpenGen = 0;
     let deckRenderScope: AbortController | null = null;
     let galleryRenderScope: AbortController | null = null;
     interface GalleryThumbSlot {
@@ -469,10 +495,11 @@ export function activate(ctx: PluginFrontendContext): () => void {
     const openNewNote = (initialFile?: File | null) => {
       const state = snapshot;
       if (!state) return;
+      const openGen = ++surfaceOpenGen;
       if (state.decks.length === 0) {
         openDeckDialog(null, signal, (newDeckId) => {
           selectedDeckId = newDeckId;
-          if (!signal.aborted && snapshot) {
+          if (!signal.aborted && openGen === surfaceOpenGen && snapshot) {
             activeSurface?.dispose();
             activeSurface = openEditorSurface({
               ctx,
@@ -612,6 +639,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
 
     const openEditNote = (note: OcclusionNote) => {
       if (!snapshot) return;
+      surfaceOpenGen += 1;
       activeSurface?.dispose();
       activeSurface = openEditorSurface({
         ctx,
@@ -625,9 +653,10 @@ export function activate(ctx: PluginFrontendContext): () => void {
     };
 
     const openEditProposal = async (proposalId: string, state: StateSnapshot) => {
+      const openGen = ++surfaceOpenGen;
       try {
         const res = await ctx.call<GetProposalResult>("get-proposal", { proposalId });
-        if (signal.aborted) return;
+        if (signal.aborted || openGen !== surfaceOpenGen) return;
         const latestState = snapshot ?? state;
         if (res.proposal.status === "saved" && res.proposal.savedNoteId) {
           const existing = latestState.notes.find((n) => n.id === res.proposal.savedNoteId);
@@ -648,11 +677,12 @@ export function activate(ctx: PluginFrontendContext): () => void {
           onSaved: (nextState) => publish(nextState),
         });
       } catch (cause) {
-        if (!signal.aborted) errorEl.textContent = errorMessage(cause);
+        if (!signal.aborted && openGen === surfaceOpenGen) errorEl.textContent = errorMessage(cause);
       }
     };
 
     const startReview = (mode: "fsrs" | "practice", noteId?: string) => {
+      surfaceOpenGen += 1;
       activeSurface?.dispose();
       activeSurface = openReviewSurface({
         ctx,
@@ -1068,7 +1098,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
       { signal },
     );
 
-    observe((state, err) => {
+    observe((state, err, isFresh) => {
       if (signal.aborted) return;
       if (err) {
         errorEl.textContent = err;
@@ -1077,9 +1107,13 @@ export function activate(ctx: PluginFrontendContext): () => void {
       if (state) {
         renderStudio(state);
         if (pendingStudioIntent) {
-          const nextIntent = pendingStudioIntent;
-          pendingStudioIntent = null;
-          consumeIntent(nextIntent, state);
+          const shouldDefer =
+            !isFresh && (snapshotDirty || intentMissingFromState(pendingStudioIntent, state));
+          if (!shouldDefer) {
+            const nextIntent = pendingStudioIntent;
+            pendingStudioIntent = null;
+            consumeIntent(nextIntent, state);
+          }
         }
       }
     }, signal);
@@ -1088,6 +1122,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
       if (studioIntentConsumer === consumeIntent) {
         studioIntentConsumer = null;
       }
+      surfaceOpenGen += 1;
       deckRenderScope?.abort();
       galleryRenderScope?.abort();
       view.abort();
@@ -1134,9 +1169,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
         errorEl.textContent = "";
         const next = await ctx.call<StateSnapshot>("save-settings", patch);
         if (signal.aborted) return;
-        latestState = next;
         publish(next);
-        syncRows(next);
       } catch (cause) {
         showErr(cause);
         throw cause;
@@ -1286,6 +1319,7 @@ export function activate(ctx: PluginFrontendContext): () => void {
         return;
       }
       if (!state) return;
+      if (latestState && state.revision < latestState.revision) return;
       latestState = state;
       syncRows(state);
     }, signal);
@@ -1320,12 +1354,14 @@ export function activate(ctx: PluginFrontendContext): () => void {
   registrations.push(
     ctx.onNotification((event) => {
       if ((!event.pluginId || event.pluginId === ctx.manifest.id) && event.topic === "changed") {
+        snapshotDirty = true;
         void refresh();
       }
     }),
   );
   registrations.push(
     ctx.onResync(() => {
+      snapshotDirty = true;
       void refresh();
     }),
   );
