@@ -1,4 +1,8 @@
 node_modules/
 dist/
 .sdk/
+.worktrees/
 *.log
+*.bak
+*.corrupt.*.json
+.DS_Store

@@ -73,7 +73,7 @@ async function main() {
     bundle: true,
     format: "cjs",
     platform: "node",
-    target: "node20",
+    target: "node22",
     metafile: true,
     minify: false,
     logLevel: "silent",
