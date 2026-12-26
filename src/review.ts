@@ -63,6 +63,8 @@ const RATINGS: ReadonlyArray<{ value: Rating; label: string; key: string; cls: s
 const STALE_TICKET_RE =
   /expired|changed elsewhere|no longer|not due|selection changed|new-proposition limit|Elavult ismétlési jegy|Érvénytelen vagy lejárt|nem ehhez a kártyához|már nem létezik|új kártya limitet|még nem esedékes/i;
 
+const RICH_TEXT_RE = /[$`*_\\]|\\\[|\\\(/;
+
 export const STALE_TICKET_NOTICE = "A kártya másik lapon frissült — következő kártya betöltve.";
 
 function isStaleTicketError(cause: unknown): boolean {
@@ -210,6 +212,8 @@ export function openReviewSurface(options: OpenReviewOptions): PluginWidgetHandl
         let practiceIndex = 0;
         let currentImage: AcquiredImageUrl | null = null;
         let actionsRenderScope: AbortController | null = null;
+        let noteRenderScope: AbortController | null = null;
+        const noteMdHandles: Array<{ dispose(): void }> = [];
         let toggleAllHidden = false;
         let pendingRequestIds = new Map<Rating, string>();
         let dueTimer: number | null = null;
@@ -242,7 +246,46 @@ export function openReviewSurface(options: OpenReviewOptions): PluginWidgetHandl
           }
         }
 
+        function disposeNoteWidgets(): void {
+          while (noteMdHandles.length > 0) {
+            const h = noteMdHandles.pop();
+            try {
+              h?.dispose();
+            } catch {
+              // Ignore cleanup errors.
+            }
+          }
+          if (noteRenderScope) {
+            noteRenderScope.abort();
+            noteRenderScope = null;
+          }
+        }
+
+        signal.addEventListener("abort", disposeNoteWidgets, { once: true });
+
+        function renderRichNote(target: HTMLElement, text: string, scopeSignal: AbortSignal): void {
+          if (text && typeof ctx.ui?.mountMarkdown === "function" && RICH_TEXT_RE.test(text)) {
+            try {
+              const mdHandle = ctx.ui.mountMarkdown(target, { text }, { signal: scopeSignal });
+              if (mdHandle && typeof mdHandle.dispose === "function") {
+                noteMdHandles.push(mdHandle);
+              }
+              return;
+            } catch {
+              // Fall back cleanly to plain text if markdown mount fails.
+            }
+          }
+          target.textContent = text;
+        }
+
+        function createCalloutNoteEl(text: string, scopeSignal: AbortSignal): HTMLElement {
+          const node = el("div", "io-callout-note");
+          renderRichNote(node, text, scopeSignal);
+          return node;
+        }
+
         function renderNoteCallout(): void {
+          disposeNoteWidgets();
           noteCallout.replaceChildren();
           if (phase.kind !== "front" && phase.kind !== "revealed" && phase.kind !== "rating") {
             noteCallout.hidden = true;
@@ -280,13 +323,16 @@ export function openReviewSurface(options: OpenReviewOptions): PluginWidgetHandl
               return;
             }
 
+            noteRenderScope = lifetime(signal);
+            const noteSignal = noteRenderScope.signal;
+
             const list = el("div", "io-rec-answer-list");
             for (const field of filledFields) {
               const row = el("div", "io-rec-answer-row");
               if (field.label.trim()) {
                 row.append(el("strong", "io-callout-label", field.label.trim()));
               }
-              row.append(el("p", "io-callout-note", field.value.trim()));
+              row.append(createCalloutNoteEl(field.value.trim(), noteSignal));
               list.append(row);
             }
             const noteText = currentNote.note?.trim();
@@ -294,11 +340,12 @@ export function openReviewSurface(options: OpenReviewOptions): PluginWidgetHandl
               const noteRow = el("div", "io-rec-answer-row");
               noteRow.append(
                 el("strong", "io-callout-label", "Jegyzet"),
-                el("p", "io-callout-note", noteText),
+                createCalloutNoteEl(noteText, noteSignal),
               );
               list.append(noteRow);
             }
             if (list.childElementCount === 0) {
+              disposeNoteWidgets();
               noteCallout.hidden = true;
               return;
             }
@@ -319,15 +366,17 @@ export function openReviewSurface(options: OpenReviewOptions): PluginWidgetHandl
             noteCallout.hidden = true;
             return;
           }
+          noteRenderScope = lifetime(signal);
+          const noteSignal = noteRenderScope.signal;
           for (const m of matching) {
             if (m.label) noteCallout.append(el("strong", "io-callout-label", m.label));
-            if (m.note) noteCallout.append(el("p", "io-callout-note", m.note));
+            if (m.note) noteCallout.append(createCalloutNoteEl(m.note, noteSignal));
           }
           if (sharedNote) {
             const noteRow = el("div", "io-rec-answer-row");
             noteRow.append(
               el("strong", "io-callout-label", "Jegyzet"),
-              el("p", "io-callout-note", sharedNote),
+              createCalloutNoteEl(sharedNote, noteSignal),
             );
             noteCallout.append(noteRow);
           }
@@ -811,6 +860,7 @@ export function openReviewSurface(options: OpenReviewOptions): PluginWidgetHandl
         return () => {
           itemGen += 1;
           clearDueTimer();
+          disposeNoteWidgets();
           actionsRenderScope?.abort();
           scope.abort();
           releaseCurrentImage();

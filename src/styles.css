@@ -737,6 +737,23 @@
   white-space: pre-wrap;
 }
 
+.io-callout-note [data-plugin-ui-widget] {
+  white-space: normal;
+  min-width: 0;
+}
+
+.io-callout-note [data-plugin-ui-widget] p {
+  margin: 0.15em 0;
+}
+
+.io-callout-note [data-plugin-ui-widget] p:first-child {
+  margin-top: 0;
+}
+
+.io-callout-note [data-plugin-ui-widget] p:last-child {
+  margin-bottom: 0;
+}
+
 .io-review-actions {
   display: flex;
   align-items: flex-start;

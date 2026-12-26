@@ -1941,3 +1941,164 @@ describe("IO-8: backend.ts saveNote preserves prevNote imageWidth/imageHeight in
     }
   });
 });
+
+describe("P1: Review callout renders LaTeX/Markdown via ctx.ui.mountMarkdown and disposes handles on card change/unmount/abort", () => {
+  it("mounts markdown for recognition fields/notes and occlusion mask/shared notes, leaves plain text untouched, and disposes handles cleanly", async () => {
+    const dom = installFakeDom();
+    try {
+      const ac = new AbortController();
+      const container = new FakeElement("div");
+
+      const activeHandles = new Set<number>();
+      let nextHandleId = 1;
+      const mountedTexts: string[] = [];
+
+      const recNote: OcclusionNote = makeSampleNote({
+        id: "n-rec-md",
+        title: "Szövettan",
+        imageId: crypto.randomUUID(),
+        cardMode: "recognition",
+        masks: [],
+        recognitionFields: [
+          { label: "Képlet", value: "$E = h\\nu$" },
+          { label: "Egyszerű", value: "Sima szöveg" },
+        ],
+        note: "Kiemelt **megjegyzés**",
+      });
+      const recCard: OcclusionCard = {
+        ...makeSampleCard(recNote),
+        id: "c-rec-md",
+        targetKey: "recognition",
+      };
+
+      const occNote: OcclusionNote = makeSampleNote({
+        id: "n-occ-md",
+        title: "Ábra",
+        imageId: crypto.randomUUID(),
+        cardMode: "occlusion",
+        masks: [
+          {
+            id: "m1",
+            kind: "rect",
+            x: 0.1,
+            y: 0.1,
+            w: 0.2,
+            h: 0.2,
+            groupId: null,
+            order: 0,
+            label: "Struktúra",
+            note: "Maszk képlet: $\\nabla f = 0$",
+          },
+        ],
+        note: "Közös `kód` jegyzet",
+      });
+      const occCard: OcclusionCard = {
+        ...makeSampleCard(occNote),
+        id: "c-occ-md",
+        targetKey: "mask:m1",
+      };
+
+      let nextCount = 0;
+      const unmountRef: { fn?: () => void } = {};
+      const ctx = {
+        signal: ac.signal,
+        call: async (op: string, payload?: Record<string, unknown>) => {
+          if (op === "get-image") {
+            return { imageId: String(payload?.imageId ?? "img"), mime: "image/png", base64: PNG_BASE64 };
+          }
+          if (op === "next-review") {
+            nextCount += 1;
+            if (nextCount === 1) {
+              return {
+                item: { ticketId: "t1", card: recCard, note: recNote, intervals: { 1: 60_000, 2: 300_000, 3: 600_000, 4: 86_400_000 }, remainingDue: 2, studyDay: "2026-05-15" },
+                remainingDue: 2,
+                nextDueAt: null,
+              } satisfies NextReviewResult;
+            }
+            if (nextCount === 2) {
+              return {
+                item: { ticketId: "t2", card: occCard, note: occNote, intervals: { 1: 60_000, 2: 300_000, 3: 600_000, 4: 86_400_000 }, remainingDue: 1, studyDay: "2026-05-15" },
+                remainingDue: 1,
+                nextDueAt: null,
+              } satisfies NextReviewResult;
+            }
+            return { item: null, remainingDue: 0, nextDueAt: null } satisfies NextReviewResult;
+          }
+          if (op === "rate-card") {
+            return {
+              deduplicated: false,
+              state: makeSnapshot({ revision: nextCount + 1 }),
+            };
+          }
+          throw new Error(`Unexpected op: ${op}`);
+        },
+        ui: {
+          openSurface: (props: { content: (el: HTMLElement, sig: AbortSignal) => () => void }) => {
+            unmountRef.fn = props.content(container as unknown as HTMLElement, ac.signal);
+            return { update() {}, dispose: () => unmountRef.fn?.() };
+          },
+          mountMarkdown: (host: HTMLElement, props: { text: string }) => {
+            const id = nextHandleId++;
+            activeHandles.add(id);
+            mountedTexts.push(props.text);
+            const w = new FakeElement("div");
+            w.setAttribute("data-plugin-ui-widget", "markdown");
+            w.textContent = props.text;
+            (host as unknown as FakeElement).append(w);
+            return {
+              update() {},
+              dispose() {
+                activeHandles.delete(id);
+              },
+            };
+          },
+        },
+      } as unknown as PluginFrontendContext;
+
+      const cache = new ImageUrlCache(ctx, 10);
+      openReviewSurface({
+        ctx,
+        parentSignal: ac.signal,
+        imageCache: cache,
+        mode: "fsrs",
+        onStateChanged: () => {},
+      });
+
+      // Card 1 (recognition): before reveal -> 0 markdown mounts
+      await flushMicrotasks(12);
+      assert.equal(mountedTexts.length, 0);
+      assert.equal(activeHandles.size, 0);
+
+      // Reveal card 1 -> mounts markdown for "$E = h\\nu$" and "Kiemelt **megjegyzés**", plain text for "Sima szöveg"
+      dom.fakeWindow.dispatchEvent("keydown", { code: "Space", key: " ", target: container, preventDefault() {} });
+      await flushMicrotasks(6);
+      assert.deepEqual(mountedTexts, ["$E = h\\nu$", "Kiemelt **megjegyzés**"]);
+      assert.equal(activeHandles.size, 2);
+
+      // Rate card 1 -> transitions to card 2 (occlusion, front) -> card 1 handles MUST be disposed!
+      dom.fakeWindow.dispatchEvent("keydown", { code: "Digit3", key: "3", target: container, preventDefault() {} });
+      await flushMicrotasks(12);
+      assert.equal(activeHandles.size, 0, "Previous card's markdown handles must be disposed on card change");
+
+      // Reveal card 2 (occlusion) -> mounts markdown for mask note + shared note
+      mountedTexts.length = 0;
+      dom.fakeWindow.dispatchEvent("keydown", { code: "Space", key: " ", target: container, preventDefault() {} });
+      await flushMicrotasks(6);
+      assert.deepEqual(mountedTexts, ["Maszk képlet: $\\nabla f = 0$", "Közös `kód` jegyzet"]);
+      assert.equal(activeHandles.size, 2);
+
+      // Unmount surface -> disposes remaining handles!
+      unmountRef.fn?.();
+      assert.equal(activeHandles.size, 0, "Unmount must dispose all active markdown handles");
+
+      // CSS normalization check
+      const css = fs.readFileSync(path.resolve(import.meta.dirname, "..", "src/styles.css"), "utf8");
+      assert.ok(css.includes(".io-callout-note [data-plugin-ui-widget] p"));
+
+      ac.abort();
+      cache.disposeAll();
+    } finally {
+      dom.restore();
+    }
+  });
+});
